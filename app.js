@@ -608,8 +608,6 @@ function renderPurchase(purchase) {
 
         actions.appendChild(remove);
     }
-        actions.append(edit, remove);
-    }
 
     card.append(header, details, payer, entered, actions);
 
