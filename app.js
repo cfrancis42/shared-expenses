@@ -1,4 +1,3 @@
-
 /* ==========================================
    SHARED EXPENSES
    Version 1 - Application Logic
@@ -31,6 +30,7 @@ function formatDate(date) {
         .toLocaleDateString('en-US', {
             month: 'short',
             day: 'numeric',
+
             year: 'numeric'
         });
 }
@@ -382,7 +382,8 @@ function resetPurchaseForm() {
 }
 
 function editPurchase(purchase) {
-    if (currentProfile.role !== 'admin') return;
+    if (currentProfile.role !== 'admin' &&
+        purchase.entered_by !== currentUser.id) return;
 
     editingPurchase = purchase;
 
