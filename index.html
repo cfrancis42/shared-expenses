@@ -1,0 +1,235 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+
+    <meta name="apple-mobile-web-app-capable"
+          content="yes">
+
+    <title>Shared Expenses</title>
+
+    <link rel="stylesheet" href="style.css">
+
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+
+<body>
+
+    <!-- LOGIN SCREEN -->
+
+    <section id="login-screen">
+
+        <h1>Shared Expenses</h1>
+        <p>Welcome! Please sign in.</p>
+
+        <form id="login-form">
+
+            <label for="email">Email</label>
+            <input type="email" id="email"
+                   autocomplete="username" required>
+
+            <label for="password">Password</label>
+            <input type="password" id="password"
+                   autocomplete="current-password" required>
+
+            <button type="submit">Sign In</button>
+
+        </form>
+
+        <p id="login-message" role="status"></p>
+
+    </section>
+
+
+    <!-- MAIN APPLICATION -->
+
+    <main id="app-screen" hidden>
+
+        <header>
+            <h1>Shared Expenses</h1>
+            <p id="welcome-message"></p>
+
+            <button id="logout-button">
+                Sign Out
+            </button>
+        </header>
+
+
+        <!-- NAVIGATION -->
+
+        <nav>
+            <button data-page="add-page">
+                Add Purchase
+            </button>
+
+            <button data-page="history-page">
+                History
+            </button>
+
+            <button data-page="summary-page">
+                Summary
+            </button>
+        </nav>
+
+
+        <!-- ADD PURCHASE PAGE -->
+
+        <section id="add-page" class="page">
+
+            <h2>Add Purchase</h2>
+
+            <form id="purchase-form">
+
+                <label for="purchase-date">
+                    Purchase Date
+                </label>
+
+                <input type="date"
+                       id="purchase-date" required>
+
+
+                <label for="description">
+                    Store or Description
+                </label>
+
+                <input type="text"
+                       id="description"
+                       placeholder="Food Lion, House Cleaning..."
+                       required>
+
+
+                <label for="amount">Amount ($)</label>
+
+                <input type="number"
+                       id="amount"
+                       min="0.01"
+                       step="0.01"
+                       inputmode="decimal"
+                       placeholder="0.00"
+                       required>
+
+
+                <label for="category">Category</label>
+
+                <select id="category">
+                    <option value="">Select category</option>
+                </select>
+
+
+                <label for="paid-by">Paid By</label>
+
+                <select id="paid-by" required>
+                </select>
+
+
+                <label for="receipt">
+                    Receipt Photo (Optional)
+                </label>
+
+                <input type="file"
+                       id="receipt"
+                       accept="image/*">
+
+
+                <p>Expense split: 50/50</p>
+
+                <button type="submit">
+                    Save Purchase
+                </button>
+
+            </form>
+
+            <p id="purchase-message" role="status"></p>
+
+        </section>
+
+
+        <!-- PURCHASE HISTORY PAGE -->
+
+        <section id="history-page" class="page" hidden>
+
+            <h2>Purchase History</h2>
+
+            <label for="history-start">From</label>
+            <input type="date" id="history-start">
+
+            <label for="history-end">To</label>
+            <input type="date" id="history-end">
+
+            <label for="sort-order">Sort By</label>
+
+            <select id="sort-order">
+                <option value="desc">
+                    Newest First
+                </option>
+                <option value="asc">
+                    Oldest First
+                </option>
+            </select>
+
+            <button id="filter-history">
+                Apply Filters
+            </button>
+
+            <button id="clear-history">
+                Clear Filters
+            </button>
+
+            <p id="history-message" role="status"></p>
+
+            <div id="purchase-list"></div>
+
+        </section>
+
+
+        <!-- SUMMARY PAGE -->
+
+        <section id="summary-page" class="page" hidden>
+
+            <h2>Expense Summary</h2>
+
+            <label for="summary-start">Start Date</label>
+            <input type="date" id="summary-start">
+
+            <label for="summary-end">End Date</label>
+            <input type="date" id="summary-end">
+
+            <button id="calculate-summary">
+                Calculate Summary
+            </button>
+
+            <p id="summary-message" role="status"></p>
+
+            <div id="summary-results" hidden>
+
+                <div class="summary-card">
+                    <h3>Total Shared Expenses</h3>
+                    <p id="total-expenses">$0.00</p>
+                </div>
+
+                <div id="individual-totals"></div>
+
+                <div class="summary-card">
+                    <h3>Each Person's Share</h3>
+                    <p id="individual-share">$0.00</p>
+                </div>
+
+                <div class="summary-card balance-card">
+                    <h3>Settlement Amount</h3>
+                    <p id="settlement-result"></p>
+                </div>
+
+            </div>
+
+        </section>
+
+    </main>
+
+    <script src="config.js"></script>
+    <script src="app.js"></script>
+
+</body>
+</html>
