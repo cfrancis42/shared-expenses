@@ -578,12 +578,19 @@ function renderPurchase(purchase) {
         actions.appendChild(receiptButton);
     }
 
-    if (currentProfile.role === 'admin') {
+        if (currentProfile.role === 'admin' ||
+        purchase.entered_by === currentUser.id) {
+
         const edit = element('button', 'Edit');
 
         edit.addEventListener('click', () => {
             editPurchase(purchase);
         });
+
+        actions.appendChild(edit);
+    }
+
+    if (currentProfile.role === 'admin') {
 
         const remove = element(
             'button', 'Delete', 'delete-button'
@@ -599,6 +606,8 @@ function renderPurchase(purchase) {
             }
         });
 
+        actions.appendChild(remove);
+    }
         actions.append(edit, remove);
     }
 
