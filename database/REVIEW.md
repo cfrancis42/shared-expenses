@@ -76,7 +76,9 @@ separate authorization.
    lock, private ledger, request fences and authorized API wrappers, and
    leaves the balance inactive. Verify inactive state, API grants and
    legacy purchase and receipt smoke checks at the authorized stage before
-   deploying the frontend. An invalid historical split aborts the transaction.
+   deploying the frontend. Validating the constraint takes a purchase-table
+   lock, so use the approved cutover window. An invalid historical split
+   aborts the transaction.
 4. **Frontend stage.** Release the compatible frontend separately. Before
    activation it must preserve purchase and receipt flows, show the continuous
    outstanding balance as unavailable, and disable new payments. History
@@ -128,6 +130,12 @@ separate authorization.
   The opt-in fallback mounts only the pinned image roots read-only and runs
   the services on loopback in one internal-network container, with temporary
   writable paths. It does not publish ports.
+- Run `python tests/graphql_api.py` on compatible Debian amd64 tooling
+  with `dpkg-deb`. It verifies official package hashes, extracts PostgreSQL
+  17.12 and pg_graphql 1.6.3 in a temporary directory, and uses a Unix socket
+  with synthetic roles and data. Use `--package-dir` for a verified local
+  cache of the packages. It exercises the extension directly rather than
+  the hosted GraphQL gateway.
 - Run `python tests/ui.py` with Python Playwright and Chromium. Set
   `CHROMIUM` if the executable is elsewhere. The browser intercepts every
   request and loads the real frontend with synthetic Auth, data and Storage
