@@ -378,3 +378,19 @@ button:focus-visible {
         font-size: 25px;
     }
 }
+
+.payment-card {
+    border-inline-start: 4px solid #6371a4;
+}
+
+#payment-dialog {
+    width: min(28rem, 90vw);
+    box-sizing: border-box;
+    border: 1px solid #acb5ce;
+    border-radius: 0.75rem;
+    padding: 1.25rem;
+}
+
+#payment-dialog::backdrop {
+    background: rgb(0 0 0 / 45%);
+}

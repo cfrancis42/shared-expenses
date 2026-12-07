@@ -208,27 +208,44 @@
 
             <div id="summary-results" hidden>
 
-                <div class="summary-card">
+                <div class="summary-card" data-spending-result>
                     <h3>Total Shared Expenses</h3>
                     <p id="total-expenses">$0.00</p>
                 </div>
 
-                <div id="individual-totals"></div>
+                <div id="individual-totals" data-spending-result></div>
 
-                <div class="summary-card">
+                <div class="summary-card" data-spending-result>
                     <h3>Each Person's Share</h3>
                     <p id="individual-share">$0.00</p>
                 </div>
 
                 <div class="summary-card balance-card">
                     <h3>Settlement Amount</h3>
-                    <p id="settlement-result"></p>
+                    <p id="settlement-result" role="status"></p>
+                    <button type="button" id="record-payment" disabled>Record Payment</button>
                 </div>
 
             </div>
 
         </section>
 
+        <dialog id="payment-dialog" aria-labelledby="payment-title">
+            <form id="payment-form">
+                <h2 id="payment-title">Record Payment</h2>
+                <p id="payment-direction"></p>
+                <label for="payment-amount">Amount in USD</label>
+                <input id="payment-amount" inputmode="decimal" required>
+                <div id="payment-reason-field" hidden>
+                    <label for="payment-reason">Correction reason</label>
+                    <textarea id="payment-reason" maxlength="500"></textarea>
+                </div>
+                <p id="payment-message" role="status"></p>
+                <button type="submit" id="save-payment">Save payment</button>
+                <button type="button" id="reverse-payment" hidden>Reverse payment</button>
+                <button type="button" id="close-payment">Close</button>
+            </form>
+        </dialog>
     </main>
 
     <script src="config.js"></script>
