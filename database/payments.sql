@@ -34,6 +34,8 @@ CREATE TABLE v11_payments.events (
 );
 CREATE UNIQUE INDEX payments_one_original ON v11_payments.events(payment_id)
     WHERE action = 'record';
+CREATE INDEX payments_history_order ON v11_payments.events(recorded_at DESC, sequence DESC)
+    WHERE action = 'record';
 CREATE INDEX payments_event_order ON v11_payments.events(payment_id, sequence DESC);
 
 ALTER TABLE v11_payments.state ENABLE ROW LEVEL SECURITY;
@@ -78,7 +80,9 @@ BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'Activation requires READ COMMITTED';
     END IF;
-    LOCK TABLE public.purchases IN ACCESS SHARE MODE;
+    -- Drain purchase DML before locking the singleton. Subsequent DML
+    -- cannot start until the cutover commits. Keep this order for writers.
+    LOCK TABLE public.purchases IN SHARE ROW EXCLUSIVE MODE;
     PERFORM 1 FROM v11_payments.state FOR UPDATE;
     IF $1 IS NULL OR $2 IS NULL OR $1 = $2 OR $3 IS NULL
        OR $3::text IN ('NaN', 'Infinity', '-Infinity') OR $3 <> trunc($3)
@@ -134,33 +138,62 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION v11_payments.history(date_start date, date_end date, page_offset integer)
-RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = '' AS $$
+CREATE FUNCTION v11_payments.history(
+    date_start date, date_end date, snapshot_event bigint, before_event bigint, page_size integer
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = '' AS $$
 DECLARE s v11_payments.state;
+DECLARE horizon bigint;
+DECLARE before_time timestamptz;
 DECLARE result jsonb;
 BEGIN
     SELECT * INTO STRICT s FROM v11_payments.state;
     PERFORM v11_payments.member(s);
-    IF page_offset IS NULL OR page_offset < 0 OR date_start > date_end THEN
+    IF page_size IS NULL OR page_size NOT BETWEEN 1 AND 100
+       OR date_start > date_end OR snapshot_event < 0
+       OR (before_event IS NOT NULL AND (snapshot_event IS NULL OR before_event > snapshot_event)) THEN
         RAISE EXCEPTION 'Invalid payment history filter.';
     END IF;
-    SELECT coalesce(jsonb_agg(to_jsonb(page) ORDER BY page.payment_id), '[]'::jsonb)
-    INTO result FROM (
-        SELECT original.payment_id, original.actor AS entered_by, original.payer,
-               trunc(original.cents)::text AS original_cents, trunc(latest.cents)::text AS cents,
-               (original.recorded_at AT TIME ZONE 'UTC')::date AS payment_date,
-               latest.sequence::text AS event_version, latest.action, latest.reason, latest.actor AS corrected_by, latest.recorded_at,
-               CASE original.payer WHEN s.first_id THEN s.second_id ELSE s.first_id END AS recipient
-        FROM v11_payments.events original
-        CROSS JOIN LATERAL (
-            SELECT * FROM v11_payments.events e WHERE e.payment_id = original.payment_id
-            ORDER BY e.sequence DESC LIMIT 1
-        ) latest
-        WHERE original.action = 'record'
-          AND (date_start IS NULL OR (original.recorded_at AT TIME ZONE 'UTC')::date >= date_start)
-          AND (date_end IS NULL OR (original.recorded_at AT TIME ZONE 'UTC')::date <= date_end)
-        ORDER BY original.payment_id LIMIT 500 OFFSET page_offset
-    ) page;
+    IF before_event IS NOT NULL THEN
+        SELECT recorded_at INTO STRICT before_time FROM v11_payments.events
+        WHERE sequence = before_event AND action = 'record';
+    END IF;
+    -- Event allocation is serialized by the state lock. Pin the committed
+    -- high-water mark so later inserts and corrections stay out of all pages.
+    SELECT least(snapshot_event, coalesce(max(sequence), 0)) INTO horizon
+    FROM v11_payments.events;
+
+    WITH originals AS (
+        SELECT payment_id, actor, payer, cents, recorded_at, sequence
+        FROM v11_payments.events
+        WHERE action = 'record' AND sequence <= horizon
+          AND (date_start IS NULL OR recorded_at >= date_start::timestamp AT TIME ZONE 'UTC')
+          AND (date_end IS NULL OR recorded_at < (date_end + 1)::timestamp AT TIME ZONE 'UTC')
+          AND (before_event IS NULL OR (recorded_at, sequence) < (before_time, before_event))
+        ORDER BY recorded_at DESC, sequence DESC LIMIT page_size + 1
+    ), page AS (
+        SELECT * FROM originals ORDER BY recorded_at DESC, sequence DESC LIMIT page_size
+    )
+    SELECT jsonb_build_object(
+        'snapshot_event', horizon::text,
+        'next_event', CASE WHEN (SELECT count(*) FROM originals) > page_size
+            THEN (SELECT page.sequence::text FROM page ORDER BY page.recorded_at, page.sequence LIMIT 1) END,
+        'items', coalesce(jsonb_agg(jsonb_build_object(
+            'payment_id', original.payment_id, 'entered_by', original.actor, 'payer', original.payer,
+            'original_cents', trunc(original.cents)::text, 'cents', latest.events->-1->>'cents',
+            'payment_date', (original.recorded_at AT TIME ZONE 'UTC')::date,
+            'event_version', latest.events->-1->>'version', 'action', latest.events->-1->>'action',
+            'recipient', CASE original.payer WHEN s.first_id THEN s.second_id ELSE s.first_id END,
+            'events', latest.events
+        ) ORDER BY original.recorded_at DESC, original.sequence DESC), '[]'::jsonb)
+    ) INTO result
+    FROM page original
+    CROSS JOIN LATERAL (
+        SELECT jsonb_agg(jsonb_build_object(
+            'version', e.sequence::text, 'action', e.action, 'actor', e.actor,
+            'cents', trunc(e.cents)::text, 'reason', e.reason, 'recorded_at', e.recorded_at
+        ) ORDER BY e.sequence) AS events
+        FROM v11_payments.events e WHERE e.payment_id = original.payment_id AND e.sequence <= horizon
+    ) latest;
     RETURN result;
 END
 $$;
@@ -202,7 +235,7 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Payment recording is paused.';
     END IF;
     IF s.revision <> $2 THEN
-        RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'Balance changed. Review it and try again.';
+        RAISE EXCEPTION USING ERRCODE = 'PT409', MESSAGE = 'Balance changed. Review it and try again.';
     END IF;
     IF $5 NOT IN (s.first_id, s.second_id) THEN
         RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'Invalid payer.';
@@ -222,7 +255,7 @@ BEGIN
         SELECT * INTO latest FROM v11_payments.events e WHERE e.payment_id = $4
         ORDER BY e.sequence DESC LIMIT 1;
         IF latest.sequence IS DISTINCT FROM $8 THEN
-            RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'Payment changed. Review it and try again.';
+            RAISE EXCEPTION USING ERRCODE = 'PT409', MESSAGE = 'Payment changed. Review it and try again.';
         END IF;
         IF latest.action = 'reverse' OR $5 <> original.payer OR $7 IS NULL
            OR char_length(btrim($7)) NOT BETWEEN 1 AND 500 THEN
@@ -243,14 +276,16 @@ $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA v11_payments FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA v11_payments FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA v11_payments FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION v11_payments.read_balance(), v11_payments.history(date,date,integer),
+GRANT EXECUTE ON FUNCTION v11_payments.read_balance(), v11_payments.history(date,date,bigint,bigint,integer),
     v11_payments.write_payment(uuid,bigint,text,uuid,uuid,numeric,text,bigint) TO authenticated;
 
 CREATE FUNCTION public.v11_balance() RETURNS jsonb
 LANGUAGE sql STABLE SET search_path = '' AS $$ SELECT v11_payments.read_balance() $$;
-CREATE FUNCTION public.v11_payment_history(date_start date, date_end date, page_offset integer)
+CREATE FUNCTION public.v11_payment_history(
+    date_start date, date_end date, snapshot_event bigint, before_event bigint, page_size integer
+)
 RETURNS jsonb LANGUAGE sql STABLE SET search_path = '' AS $$
-    SELECT v11_payments.history($1,$2,$3)
+    SELECT v11_payments.history($1,$2,$3,$4,$5)
 $$;
 CREATE FUNCTION public.v11_write_payment(
     request_id uuid, expected_revision bigint, action text, payment_id uuid,
@@ -259,10 +294,10 @@ CREATE FUNCTION public.v11_write_payment(
     SELECT v11_payments.write_payment($1,$2,$3,$4,$5,$6,$7,$8)
 $$;
 
-REVOKE ALL ON FUNCTION public.v11_balance(), public.v11_payment_history(date,date,integer),
+REVOKE ALL ON FUNCTION public.v11_balance(), public.v11_payment_history(date,date,bigint,bigint,integer),
     public.v11_write_payment(uuid,bigint,text,uuid,uuid,numeric,text,bigint)
     FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.v11_balance(), public.v11_payment_history(date,date,integer),
+GRANT EXECUTE ON FUNCTION public.v11_balance(), public.v11_payment_history(date,date,bigint,bigint,integer),
     public.v11_write_payment(uuid,bigint,text,uuid,uuid,numeric,text,bigint) TO authenticated;
 
 COMMIT;

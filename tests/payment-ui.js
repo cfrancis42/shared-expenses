@@ -9,7 +9,11 @@ const syntheticPurchases = [{
 const syntheticPayments = [{
     payment_id: 'payment', event_version: '1', payment_date: '2026-01-02',
     entered_by: 'a', payer: 'b', recipient: 'a', cents: '200', original_cents: '200',
-    action: 'record'
+    action: 'record', events: [
+        { action: 'record', cents: '300', actor: 'a', recorded_at: '2026-01-02T00:00:00Z' },
+        { action: 'replace', cents: '200', actor: 'a', recorded_at: '2026-01-02T01:00:00Z',
+            reason: 'Synthetic correction' }
+    ]
 }];
 let balance = { active: true, enabled: true, balance: '800', revision: '1', first_id: 'a', second_id: 'b' };
 const requests = [];
@@ -62,9 +66,10 @@ const db = {
     },
     async rpc(name, args) {
         if (name === 'v11_balance') return { data: balance };
-        if (name === 'v11_payment_history') return { data: syntheticPayments.filter(row =>
+        if (name === 'v11_payment_history') return { data: { items: syntheticPayments.filter(row =>
             (!args.date_start || row.payment_date >= args.date_start) &&
-            (!args.date_end || row.payment_date <= args.date_end)) };
+            (!args.date_end || row.payment_date <= args.date_end)),
+            snapshot_event: '2', next_event: null } };
         requests.push(args);
         if (loseResponse) {
             loseResponse = false;
@@ -151,6 +156,41 @@ async function runUiChecks() {
     $('purchase-form').dispatchEvent(new Event('submit', { cancelable: true }));
     await tick();
     check(syntheticPurchases.length === 2, 'new purchase entry');
+    balance = { ...balance, balance: '800', revision: '3' };
+    loseResponse = true;
+    navigate('summary-page');
+    await tick();
+    $('record-payment').click();
+    await tick();
+    $('payment-amount').value = '3.00';
+    $('save-payment').click();
+    await tick();
+    check(localStorage.getItem(paymentStorageKey()) === requests[2].request_id,
+        'only an opaque request ID survives in persistent storage');
+    sessionStorage.removeItem(paymentStorageKey());
+    pendingPayment = restorePendingPayment();
+    paymentDraft = null;
+    $('payment-dialog').close();
+    balance = { ...balance, balance: '500', revision: '4' };
+    await calculateSummary();
+    check($('record-payment').textContent === 'Check Payment History', 'tab loss surfaces recovery action');
+    $('history-start').value = '2030-01-01';
+    $('record-payment').click();
+    await tick();
+    check(!$('history-page').hidden && !$('payment-recovery').hidden &&
+        !$('history-start').value && !$('confirm-payment-review').disabled &&
+        !$('payment-dialog').open && requests.length === 3, 'recovery opens unfiltered History before any resend');
+    const audit = $('purchase-list').querySelector('.payment-card details');
+    check(audit.textContent.includes('Recorded') && audit.textContent.includes('Synthetic correction'),
+        'members can inspect the complete displayed audit');
+    $('confirm-payment-review').click();
+    check($('payment-recovery').hidden && !localStorage.getItem(paymentStorageKey()) &&
+        requests.length === 3, 'History acknowledgement does not submit a payment');
+    [...$('purchase-list').querySelectorAll('button')].find(
+        button => button.textContent === 'Correct payment').click();
+    await tick();
+    check($('payment-dialog').open && $('payment-reason-field').textContent.includes('change who owes whom'),
+        'correction UI explains possible debt reversal');
     document.body.dataset.tests = `passed-${checks}`;
 }
 

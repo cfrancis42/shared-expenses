@@ -17,22 +17,30 @@ separate authorization.
   Corrections use the original creator, or the administrator role from the
   caller's V1 profile. Requests cannot supply an actor or administrator role.
 - Original events, replacements, and reversals are append-only through the API.
-  The latest event determines the current effect. History shows the original
-  payment date in UTC and summarizes its latest correction. Corrections keep
-  the original direction. Readers can still see the original and every audit
-  event through a separately authorized database review.
+  The latest event determines the current effect. Either V1 participant can
+  expand the payment card to review every event, including its actor, time,
+  amount and reason. The original payment date is in UTC. Corrections keep
+  the original payment's direction. Reversing an older transfer may reopen a
+  settled balance or change who owes whom. Avoid personal details in reasons.
 - Purchase statements take the singleton row lock before touching purchase
-  rows. Payment writes take the same lock before evaluating the revision,
-  amount and direction. Read-only balance and History queries see a committed
-  snapshot. A correction also checks the event version so an older History
-  card cannot silently replace newer work. Transactions using stronger
-  isolation can receive PostgreSQL serialization errors and must be retried
-  as complete transactions.
+  rows. Activation first drains purchase DML with a conflicting table lock,
+  then acquires the singleton and captures the baseline before allowing
+  purchase writes to resume. Payment writes take the singleton before
+  evaluating revision, amount and direction. Stable read-only balance RPCs
+  use one statement snapshot for state and purchase totals. History uses a
+  newest-first keyset cursor pinned to a committed event watermark across pages. A correction also checks the event version so an older History
+  card cannot silently replace newer work. Stale application quotes return
+  PostgREST HTTP 409. Transactions using stronger isolation can receive native
+  PostgreSQL serialization errors and must be retried as complete transactions.
 - Request IDs are bound to actor and complete request values. Matching retries
   return the original payment ID and current balance, even while writes are
   paused. The browser retains an uncertain request in the current tab session.
-  If the tab session is lost, check History before recreating an uncertain
-  payment.
+  A separate local marker holds only the opaque request ID. If the tab is
+  lost, the app opens unfiltered Payment History before accepting another
+  payment. Check recent entries and their audit details before acknowledging
+  the review. If the outcome is unclear, wait for the pending call to settle
+  or leave it unresolved. On a different browser or with storage disabled,
+  check History manually before recreating an uncertain request.
 - The purchase revision advances on every purchase statement, including
   date-only changes, zero-row updates, and receipt edits. This conservative
   behavior can trigger a harmless stale quote. Those edits do not change the
@@ -44,9 +52,10 @@ separate authorization.
 1. Independently review the branch. Reconcile the exact hosted roles and
    routine grants, V2 isolation, source totals, and receipt object coverage.
    Verify that the Data API exposes only the invoker wrappers and exercise
-   the RPCs and receipt flows in an isolated Supabase stack using real local
-   Auth sessions. The checked-in tests use synthetic Postgres roles and a
-   Chromium API fixture.
+   receipt flows in an isolated Supabase stack. The checked-in tests use
+   synthetic Postgres roles, real local GoTrue access tokens through
+   PostgREST, and a Chromium API fixture. They do not exercise the hosted
+   configuration or the Storage server.
 2. In a separately approved cutover, reconcile participant identities,
    signed whole-cent opening amount and prior settlements. The operator-only
    activation function snapshots the signed purchase imbalance under the
@@ -69,6 +78,10 @@ separate authorization.
 - Run `python tests/payments.py` with a local Docker engine and
   `postgres:17-alpine`. The test creates and removes an isolated container
   without published ports and uses simulated JWT subjects.
+- Run `python tests/auth_api.py` on a local Docker engine to exercise real
+  GoTrue password sign-in, PostgREST role and RLS enforcement, private schema
+  denial, and concurrent payment RPCs. It uses an internal Docker network,
+  ephemeral synthetic users and no published ports.
 - Run `python tests/ui.py` with Python Playwright and Chromium. Set
   `CHROMIUM` if the executable is elsewhere. The browser intercepts every
   request and loads the real frontend with synthetic Auth, data and Storage

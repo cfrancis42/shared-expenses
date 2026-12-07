@@ -182,6 +182,10 @@
             </button>
 
             <p id="history-message" role="status"></p>
+            <div id="payment-recovery" hidden>
+                <p>A previous payment request may have completed. Check recent payments and their audit details before submitting it again. If you cannot confirm the outcome, leave the request unresolved.</p>
+                <button type="button" id="confirm-payment-review" disabled>I checked Payment History</button>
+            </div>
 
             <div id="purchase-list"></div>
 
@@ -239,6 +243,7 @@
                 <div id="payment-reason-field" hidden>
                     <label for="payment-reason">Correction reason</label>
                     <textarea id="payment-reason" maxlength="500"></textarea>
+                    <p>A correction changes the outstanding balance. Reversing a payment can reopen a settled balance or change who owes whom.</p>
                 </div>
                 <p id="payment-message" role="status"></p>
                 <button type="submit" id="save-payment">Save payment</button>

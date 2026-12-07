@@ -29,11 +29,15 @@ if not endpoint.startswith("unix://"):
 docker = ["docker", "--host", endpoint]
 
 
-def sql(statement):
-    return run(docker + [
+def psql_command():
+    return docker + [
         "exec", "-i", container, "psql", "-XqAt", "-U", "postgres",
         "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose"
-    ], statement)
+    ]
+
+
+def sql(statement):
+    return run(psql_command(), statement)
 
 
 def as_user(actor, query):
@@ -85,6 +89,51 @@ def overlap(first_statement, check_while_locked):
         writer.result()
 
 
+def barrier(held, waiting, release="COMMIT;"):
+    """Release the first transaction only after observing the second wait."""
+    with subprocess.Popen(psql_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as session:
+        try:
+            session.stdin.write(held + "\nSELECT 'ready';\n")
+            session.stdin.flush()
+            for line in session.stdout:
+                if line.strip() == "ready":
+                    break
+            else:
+                raise AssertionError(session.stderr.read())
+
+            with concurrent.futures.ThreadPoolExecutor() as workers:
+                result = workers.submit(sql, "SET application_name='v11_barrier'; " + waiting)
+                try:
+                    for _ in range(100):
+                        if sql("SELECT EXISTS (SELECT FROM pg_stat_activity "
+                               "WHERE application_name='v11_barrier' AND wait_event_type='Lock')") == "t":
+                            break
+                        if result.done():
+                            raise AssertionError("Expected the second session to wait for the lock")
+                        time.sleep(0.025)
+                    else:
+                        raise AssertionError("Second session did not reach the lock")
+                    session.stdin.write(release + "\n")
+                    session.stdin.flush()
+                    session.stdin.close()
+                    if session.wait(timeout=15):
+                        raise AssertionError(session.stderr.read())
+                finally:
+                    if session.poll() is None:
+                        session.kill()
+                        session.wait(timeout=15)
+                return result.result()
+        finally:
+            if session.poll() is None:
+                session.kill()
+
+
+def history_page(snapshot=None, cursor=None, size=100, actor=second, date="NULL"):
+    return json.loads(sql(as_user(actor, f"SELECT public.v11_payment_history("
+                                          f"{date},{date},{snapshot or 'NULL'},{cursor or 'NULL'},{size})")))
+
+
 def write(actor, payer, cents, **options):
     return json.loads(sql(as_user(actor, request(state(actor)["revision"], payer, cents, **options))))
 
@@ -113,12 +162,43 @@ try:
     denied("inactive write", as_user(first, request(state()["revision"], second, 1)), "55000")
     denied("anon RPC", "SET ROLE anon; SELECT public.v11_balance();", "42501")
     denied("V2-only balance", as_user(v2_only, "SELECT public.v11_balance()"), "42501")
-    denied("V2-only History", as_user(v2_only, "SELECT public.v11_payment_history(NULL,NULL,0)"), "42501")
+    denied("V2-only History", as_user(v2_only, "SELECT public.v11_payment_history(NULL,NULL,NULL,NULL,100)"), "42501")
     denied("V2-only mutation", as_user(v2_only, request(state()["revision"], second, 1)), "42501")
     denied("private table mutation", as_user(first, "DELETE FROM v11_payments.events"), "42501")
     denied("private activation", as_user(first, f"SELECT v11_payments.activate('{first}','{second}',0)"), "42501")
 
-    sql(f"SELECT v11_payments.activate('{first}','{second}',1200)")
+    activate = f"SELECT v11_payments.activate('{first}','{second}',1200);"
+    edit_purchase = lambda amount: f"UPDATE public.purchases SET amount={amount} WHERE id='{purchase}';"
+    sql(edit_purchase("99.00"))
+    barrier("BEGIN;" + as_user(first, edit_purchase("100.00")), activate)
+    check("activation drains earlier purchase DML and captures its committed amount",
+          sql("SELECT purchase_baseline FROM v11_payments.state") == "10000.00")
+    # Fresh fixture state is restored solely to exercise the opposite cutover order.
+    sql("UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false")
+    sql("""
+        CREATE FUNCTION public.synthetic_snapshot_pair() RETURNS jsonb
+        LANGUAGE plpgsql STABLE AS $$
+        DECLARE before jsonb := public.v11_balance();
+        BEGIN
+            PERFORM pg_advisory_xact_lock(72349);
+            RETURN jsonb_build_array(before, public.v11_balance());
+        END
+        $$;
+    """)
+    inactive_pair = json.loads(barrier("BEGIN; SELECT pg_advisory_xact_lock(72349);",
+        as_user(first, "SELECT public.synthetic_snapshot_pair()"), activate + "COMMIT;"))
+    check("one READ COMMITTED statement sees inactive state on both sides of activation",
+          inactive_pair[0] == inactive_pair[1] and not inactive_pair[0]["active"])
+    sql("UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false")
+    balance_after_wait = barrier("BEGIN;" + activate, as_user(first,
+        edit_purchase("100.02") + "SELECT public.v11_balance()->>'balance'"))
+    check("purchase DML waiting on activation contributes exactly once after cutover",
+          balance_after_wait == "1201")
+    active_pair = json.loads(barrier("BEGIN; SELECT pg_advisory_xact_lock(72349);",
+        as_user(first, "SELECT public.synthetic_snapshot_pair()"), edit_purchase("100.00") + "COMMIT;"))
+    check("one READ COMMITTED statement keeps its balance and revision through a concurrent edit",
+          active_pair[0] == active_pair[1] and active_pair[0]["balance"] == "1201"
+          and state()["revision"] != active_pair[1]["revision"])
     check("opening snapshot avoids historical double counting", state()["balance"] == "1200")
     denied("overpayment", as_user(first, request(state()["revision"], second, 1201)), "22023")
     denied("wrong direction", as_user(first, request(state()["revision"], first, 1)), "22023")
@@ -139,7 +219,7 @@ try:
     current = state()["revision"]
     overlap("BEGIN;" + as_user(first, request(current, second, 800)) + "SELECT pg_sleep(2); COMMIT;",
             lambda: denied("concurrent competing payment rejected",
-                           as_user(second, request(current, second, 800)), "40001"))
+                           as_user(second, request(current, second, 800)), "PT409"))
     check("full payment clears balance", state()["balance"] == "0")
     denied("zero balance rejects new payment", as_user(second, request(state()["revision"], second, 1)), "22023")
 
@@ -147,7 +227,7 @@ try:
     overlap("BEGIN;" + as_user(first, f"UPDATE public.purchases SET amount=100.01 WHERE id='{purchase}'")
             + "SELECT pg_sleep(2); COMMIT;",
             lambda: denied("concurrent legacy edit invalidates payment quote",
-                           as_user(second, request(current, second, 1)), "40001"))
+                           as_user(second, request(current, second, 1)), "PT409"))
     check("positive half-cent rounds away from zero", state()["balance"] == "1")
     sql(as_user(first, f"UPDATE public.purchases SET amount=99.99 WHERE id='{purchase}'"))
     check("negative half-cent rounds away from zero", state()["balance"] == "-1")
@@ -168,7 +248,7 @@ try:
                                    payment=other, reason="Denied")), "42501")
     denied("stale History cannot overwrite a correction",
            as_user(first, request(state()["revision"], second, 299, action="replace",
-                                   payment=payment, reason="Stale", version=original_version)), "40001")
+                                   payment=payment, reason="Stale", version=original_version)), "PT409")
     reversed_payment = write(first, second, 0, action="reverse", payment=payment,
                              reason="Admin reversal", version=event_version(payment))
     check("admin reversal preserves original, correction and reversal",
@@ -176,16 +256,17 @@ try:
           sql(f"SELECT string_agg(action, ',' ORDER BY sequence) FROM v11_payments.events WHERE payment_id='{payment}'")
           == "record,replace,reverse")
 
-    history = json.loads(sql(as_user(second, "SELECT public.v11_payment_history(NULL,NULL,0)")))
+    history = history_page()["items"]
     check("History preserves reversed payment details", any(
         item["payment_id"] == payment and item["action"] == "reverse" and item["original_cents"] == "400"
+        and [event["action"] for event in item["events"]] == ["record", "replace", "reverse"]
+        and item["events"][1]["reason"] == "Own correction"
         for item in history))
-    check("History date filtering", sql(as_user(first,
-          "SELECT public.v11_payment_history('1900-01-01','1900-01-01',0)")) == "[]")
+    check("History date filtering", history_page(date="'1900-01-01'")["items"] == [])
     sql("UPDATE v11_payments.state SET writes_enabled=false, revision=revision+1")
     denied("rollback pauses new writes", as_user(first, request(state()["revision"], second, 1)), "55000")
     check("rollback retains balance and History", state()["balance"] == "400" and
-          json.loads(sql(as_user(second, "SELECT public.v11_payment_history(NULL,NULL,0)"))) == history)
+          history_page()["items"] == history)
     check("rollback preserves legacy purchase writes",
           sql(as_user(first, f"UPDATE public.purchases SET description='Synthetic edited' WHERE id='{purchase}' RETURNING id")) == purchase)
 
@@ -195,6 +276,41 @@ try:
           state()["balance"] == "402")
     check("rollback retains all append-only events",
           sql("SELECT count(*) FROM v11_payments.events") == "5")
+
+    sql("UPDATE v11_payments.state SET writes_enabled=true, revision=revision+1")
+    sql(as_user(second, f"INSERT INTO public.purchases(purchase_date,amount,paid_by,entered_by) "
+                        f"VALUES ('2024-01-02',10.02,'{second}','{second}')"))
+    check("later purchase changes the debt direction", state()["balance"] == "-100")
+    page = history_page(size=1)
+    newest = write(second, first, 1)["payment_id"]
+    flipped = write(first, second, 0, action="reverse", payment=other,
+                    reason="Reverse historical payment", version=event_version(other))
+    check("reversal can legitimately reverse the direction of debt", flipped["balance"] == "701")
+    pinned = page["items"]
+    while page["next_event"]:
+        page = history_page(page["snapshot_event"], page["next_event"], size=1)
+        pinned += page["items"]
+    fresh = history_page()["items"]
+    check("History pages hold membership, audit versions and order during inserts and corrections",
+          pinned == history and fresh[0]["payment_id"] == newest
+          and any(item["payment_id"] == other and item["action"] == "reverse" for item in fresh))
+
+    sql(f"""INSERT INTO v11_payments.events
+            (payment_id, actor, request_id, action, payer, cents, request, recorded_at)
+            SELECT gen_random_uuid(), '{first}', gen_random_uuid(), 'record', '{second}', 1,
+                   '[]', '2026-01-01 00:00:00+00'
+            FROM generate_series(1, 1000)""")
+    started = time.monotonic()
+    page = history_page()
+    ids = []
+    while True:
+        ids.extend(item["payment_id"] for item in page["items"])
+        if not page["next_event"]:
+            break
+        page = history_page(page["snapshot_event"], page["next_event"])
+    check("1,000 timestamp-tied fixtures paginate without gaps or repeats",
+          len(ids) == len(set(ids)) == 1004)
+    print(f"History benchmark: {len(ids)} payments in {time.monotonic() - started:.2f}s via local psql")
 
     print(f"{checks} PostgreSQL assertions passed")
 finally:

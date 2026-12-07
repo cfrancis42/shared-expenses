@@ -456,12 +456,17 @@ async function getPurchases(start, end, ascending = false) {
    ========================================== */
 
 let historyRequest = 0;
+let reviewedPaymentMarker = null;
 
 async function loadHistory() {
     const request = ++historyRequest;
     const start = $('history-start').value;
     const end = $('history-end').value;
     const ascending = $('sort-order').value === 'asc';
+    const recoveryMarker = lostPaymentRequest();
+    reviewedPaymentMarker = null;
+    $('payment-recovery').hidden = !recoveryMarker;
+    $('confirm-payment-review').disabled = true;
     message('history-message', 'Loading history...');
     $('purchase-list').replaceChildren();
 
@@ -484,6 +489,10 @@ async function loadHistory() {
         message('history-message', `${purchases.length} purchases | Total: ${money(total / 100)}`
             + (paymentResult.failed ? ' | Payments unavailable.' : ''));
         rows.forEach(row => row.render(row.data));
+        if (recoveryMarker && !paymentResult.failed && !start && !end) {
+            reviewedPaymentMarker = recoveryMarker;
+            $('confirm-payment-review').disabled = false;
+        }
     } catch (error) {
         if (request === historyRequest) message('history-message', error.message, 'error');
     }
@@ -491,14 +500,19 @@ async function loadHistory() {
 
 async function getPayments(start, end) {
     const payments = [];
-    for (let offset = 0; ; offset += 500) {
+    let snapshot = null;
+    let cursor = null;
+    do {
         const { data, error } = await db.rpc('v11_payment_history', {
-            date_start: start || null, date_end: end || null, page_offset: offset
+            date_start: start || null, date_end: end || null,
+            snapshot_event: snapshot, before_event: cursor, page_size: 100
         });
         if (error) throw error;
-        payments.push(...data);
-        if (data.length < 500) return payments;
-    }
+        payments.push(...data.items);
+        snapshot = data.snapshot_event;
+        cursor = data.next_event;
+    } while (cursor);
+    return payments;
 }
 
 function renderPayment(payment) {
@@ -510,10 +524,17 @@ function renderPayment(payment) {
         element('div', `${personName(payment.payer)} → ${personName(payment.recipient)}`),
         element('div', `${formatDate(payment.payment_date)} (UTC)`)
     );
-    if (payment.action !== 'record') {
-        card.append(element('div', `Original: ${formatCents(payment.original_cents)}. `
-            + `${personName(payment.corrected_by)} · ${new Date(payment.recorded_at).toLocaleString()} · ${payment.reason}`));
+    const audit = element('details');
+    const events = element('ol');
+    const actions = { record: 'Recorded', replace: 'Corrected', reverse: 'Reversed' };
+    for (const event of payment.events) {
+        const amount = event.action === 'reverse' ? '' : ` · ${formatCents(event.cents)}`;
+        const reason = event.reason ? ` · ${event.reason}` : '';
+        events.append(element('li', `${actions[event.action]}${amount} · ${personName(event.actor)}`
+            + ` · ${new Date(event.recorded_at).toLocaleString()}${reason}`));
     }
+    audit.append(element('summary', 'Payment audit history'), events);
+    card.append(audit);
     if (payment.action !== 'reverse' &&
         (payment.entered_by === currentUser.id || currentProfile.role === 'admin')) {
         const correct = element('button', 'Correct payment');
@@ -823,13 +844,31 @@ function restorePendingPayment() {
     }
 }
 
+function lostPaymentRequest() {
+    try {
+        const marker = localStorage.getItem(paymentStorageKey());
+        return marker && marker !== pendingPayment?.request_id ? marker : null;
+    } catch {
+        return null;
+    }
+}
+
 function rememberPayment(request) {
+    const previous = pendingPayment;
     pendingPayment = request;
     try {
         if (request) sessionStorage.setItem(paymentStorageKey(), JSON.stringify(request));
         else sessionStorage.removeItem(paymentStorageKey());
     } catch {
-        // In-memory retry remains available if the browser blocks session storage.
+        // In-memory retry remains available if session storage is blocked.
+    }
+    try {
+        if (request) localStorage.setItem(paymentStorageKey(), request.request_id);
+        else if (previous?.request_id === localStorage.getItem(paymentStorageKey())) {
+            localStorage.removeItem(paymentStorageKey());
+        }
+    } catch {
+        // The recovery marker is optional when browser storage is blocked.
     }
 }
 
@@ -856,8 +895,10 @@ function renderBalance(state) {
         if (!state.enabled) result += ' Payment recording is paused.';
     }
     $('settlement-result').textContent = result;
-    $('record-payment').textContent = pendingPayment ? 'Retry payment request' : 'Record Payment';
-    $('record-payment').disabled = !pendingPayment &&
+    const needsHistory = lostPaymentRequest();
+    $('record-payment').textContent = needsHistory ? 'Check Payment History'
+        : pendingPayment ? 'Retry payment request' : 'Record Payment';
+    $('record-payment').disabled = !needsHistory && !pendingPayment &&
         (!state?.active || !state.enabled || BigInt(state.balance) === 0n);
 }
 
@@ -872,6 +913,13 @@ function setPaymentControls(disabled) {
 
 async function openPayment(payment = null) {
     if (openingPayment || $('payment-dialog').open) return;
+    if (lostPaymentRequest()) {
+        $('history-start').value = '';
+        $('history-end').value = '';
+        $('sort-order').value = 'desc';
+        showPage('history-page');
+        return;
+    }
     if (pendingPayment) {
         $('payment-title').textContent = 'Retry Payment Request';
         $('payment-direction').textContent = `${personName(pendingPayment.payer)} · ${formatCents(pendingPayment.cents)}`;
@@ -916,6 +964,10 @@ async function openPayment(payment = null) {
 
 async function submitPayment(reverse = false) {
     if (savingPayment) return;
+    if (lostPaymentRequest()) {
+        message('payment-message', 'Check Payment History for the previous payment request first.', 'error');
+        return;
+    }
     if (!pendingPayment) {
         const { payment, payer, available, revision } = paymentDraft;
         const amount = /^(\d+)(?:\.(\d{1,2}))?$/.exec($('payment-amount').value.trim());
@@ -943,9 +995,9 @@ async function submitPayment(reverse = false) {
     try {
         const { data, error } = await db.rpc('v11_write_payment', pendingPayment);
         if (error) {
-            if (['22023', '42501', '55000', '40001'].includes(error.code)) {
+            if (['22023', '42501', '55000', '40001', 'PT409'].includes(error.code)) {
                 rememberPayment(null);
-                if (error.code === '40001' || !paymentDraft) {
+                if (['40001', 'PT409'].includes(error.code) || !paymentDraft) {
                     $('payment-dialog').close();
                     if (!$('history-page').hidden) {
                         await loadHistory();
@@ -975,6 +1027,16 @@ async function submitPayment(reverse = false) {
         setPaymentControls(false);
     }
 }
+
+$('confirm-payment-review').addEventListener('click', () => {
+    if ($('confirm-payment-review').disabled) return;
+    if (reviewedPaymentMarker && lostPaymentRequest() === reviewedPaymentMarker) {
+        localStorage.removeItem(paymentStorageKey());
+        $('payment-recovery').hidden = true;
+    } else {
+        loadHistory();
+    }
+});
 
 $('record-payment').addEventListener('click', () => openPayment());
 $('payment-form').addEventListener('submit', event => {
