@@ -1,0 +1,160 @@
+"""Exercise the real browser UI with an in-memory Supabase-shaped fixture."""
+import os
+from pathlib import Path
+import re
+
+from playwright.sync_api import expect, sync_playwright
+
+root = Path(__file__).resolve().parents[1]
+html = (root / "index.html").read_text()
+html = re.sub(r'<script src="[^"]+"></script>', '', html)
+html = re.sub(r'<link\b[^>]*>', '', html)
+fixture = (root / "tests/payment-ui.js").read_text()
+app = (root / "app.js").read_text()
+html = html.replace('</body>', f'<script>{fixture}\n{app}</script></body>')
+origin = "http://localhost:43107/"
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(
+        executable_path=os.environ.get("CHROMIUM", "/usr/bin/chromium"),
+        args=["--disable-background-networking", "--no-proxy-server",
+              "--host-resolver-rules=MAP * ~NOTFOUND"],
+        timeout=15000,
+    )
+    context = browser.new_context(service_workers="block")
+    context.route("**/*", lambda route: route.fulfill(
+        body=html, content_type="text/html"
+    ) if route.request.url in (origin, origin + "?manual") else route.abort())
+    page = context.new_page()
+    page.goto(origin, wait_until="domcontentloaded", timeout=15000)
+    marker = page.locator("body[data-tests]")
+    result = marker.get_attribute("data-tests", timeout=10000)
+    if not result or not result.startswith("passed-"):
+        raise SystemExit(result or "Browser fixture did not finish.")
+    print(result.split("-")[1] + " Chromium UI assertions passed")
+    page.close()
+
+    def sign_in(tab):
+        tab.goto(origin + "?manual", wait_until="domcontentloaded")
+        tab.evaluate("document.querySelector('#login-form').dispatchEvent(new Event('submit', {cancelable: true}))")
+        expect(tab.locator("#app-screen")).to_be_visible()
+        tab.locator('[data-page="summary-page"]').click()
+        expect(tab.locator("#record-payment")).to_be_enabled()
+
+    sender = context.new_page()
+    peer = context.new_page()
+    for tab in (sender, peer):
+        sign_in(tab)
+        # Open both copies of the form before either creates a pending marker.
+        tab.locator("#record-payment").click()
+        expect(tab.locator("#payment-dialog")).to_be_visible()
+    sender.evaluate("""() => {
+        const original = db.rpc.bind(db);
+        db.rpc = (name, args) => name === 'v11_write_payment'
+            ? (requests.push(args), new Promise(() => {}))
+            : original(name, args);
+    }""")
+    sender.locator("#payment-amount").fill("3.00")
+    sender.locator("#save-payment").click()
+    expect(sender.locator("#save-payment")).to_be_disabled()
+    request_id = sender.evaluate("requests[0].request_id")
+    peer.locator("#payment-amount").fill("3.00")
+    peer.locator("#save-payment").click()
+    expect(peer.locator("#recovery-dialog")).to_be_visible()
+    expect(peer.locator("#recovery-message")).to_contain_text("still be processing")
+    assert peer.evaluate("requests.length") == 0, "A second live tab submitted despite the marker"
+    sender.close()
+
+    recovered = context.new_page()
+    sign_in(recovered)
+    expect(recovered.locator("#record-payment")).to_have_text("Recover Payment Request")
+    recovered.locator("#record-payment").click()
+    expect(recovered.locator("#recovery-request-id")).to_have_value(request_id)
+    expect(recovered.locator("#recovery-message")).to_contain_text("still be processing")
+    assert recovered.evaluate("(id) => localStorage.getItem(paymentStorageKey() + ':' + id)", request_id) == request_id
+
+    # Unrelated History already exists. Only an outcome for the exact ID can clear its marker.
+    recovered.evaluate("""(id) => requestOutcomes.set(id, {
+        status: 'committed', action: 'record', payment_id: 'delayed'
+    })""", request_id)
+    recovered.locator("#fence-payment-request").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("payment completed")
+    assert recovered.evaluate("(id) => recoveryCalls.at(-1).request_id === id && recoveryCalls.at(-1).fence", request_id)
+    assert recovered.evaluate("(id) => !localStorage.getItem(paymentStorageKey() + ':' + id)", request_id)
+    assert recovered.evaluate("requests.length") == 0
+    recovered.locator("#close-recovery").click()
+
+    # Distinct outstanding IDs remain tracked when two tabs race to submit.
+    waiting_id, other_id = recovered.evaluate("""() => {
+        const ids = [crypto.randomUUID(), crypto.randomUUID()];
+        for (const id of ids) localStorage.setItem(paymentStorageKey() + ':' + id, id);
+        return ids;
+    }""")
+    recovered.locator("#recover-payment").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("still be processing")
+    recovered.locator("#recovery-request-id").fill(waiting_id)
+    expect(recovered.locator("#fence-payment-request")).to_be_hidden()
+    recovered.locator("#check-payment-request").click()
+    expect(recovered.locator("#fence-payment-request")).to_be_visible()
+    recovered.locator("#fence-payment-request").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("cannot take effect")
+    assert recovered.evaluate("(id) => requestOutcomes.get(id).status", waiting_id) == "fenced"
+    assert recovered.evaluate("(id) => localStorage.getItem(paymentStorageKey() + ':' + id)", other_id) == other_id
+    recovered.locator("#close-recovery").click()
+    recovered.locator("#recover-payment").click()
+    expect(recovered.locator("#recovery-request-id")).to_have_value(other_id)
+    expect(recovered.locator("#recovery-message")).to_contain_text("still be processing")
+    recovered.locator("#fence-payment-request").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("cannot take effect")
+    recovered.locator("#close-recovery").click()
+    expect(recovered.locator("#record-payment")).to_have_text("Record Payment")
+    print("PASS cross-tab guard, delayed authenticated outcomes, and fencing without losing another marker")
+    context.close()
+
+    unavailable = browser.new_context(service_workers="block")
+    unavailable.route("**/*", lambda route: route.fulfill(
+        body=html, content_type="text/html"
+    ) if route.request.url == origin + "?manual" else route.abort())
+    unavailable.add_init_script("""for (const method of ['getItem', 'setItem', 'removeItem']) {
+        Storage.prototype[method] = () => { throw new DOMException('Blocked', 'SecurityError'); };
+    }""")
+    tab = unavailable.new_page()
+    sign_in(tab)
+    tab.locator("#record-payment").click()
+    expect(tab.locator("#payment-retry-help")).to_contain_text("Keep this request ID")
+    retained_id = tab.locator("#payment-request-id").input_value()
+    tab.locator("#save-payment").click()
+    expect(tab.locator("#payment-message")).to_contain_text("Retry this same request")
+    tab.evaluate("""() => {
+        const original = db.rpc.bind(db);
+        db.rpc = (name, args) => {
+            db.rpc = original;
+            requests.push(args);
+            return { error: { code: '42501', message: 'Temporary authorization failure' } };
+        };
+    }""")
+    tab.locator("#save-payment").click()
+    expect(tab.locator("#payment-dialog")).to_be_visible()
+    expect(tab.locator("#payment-message")).to_contain_text("Retry this same request")
+    assert tab.evaluate("(id) => pendingPayment.request_id === id", retained_id)
+    tab.locator("#save-payment").click()
+    expect(tab.locator("#payment-dialog")).to_be_hidden()
+    assert tab.evaluate("requests.length === 3 && requests.every(request => request.request_id === requests[0].request_id)")
+    assert tab.evaluate("(id) => requests[0].request_id === id", retained_id)
+    tab.close()
+    tab = unavailable.new_page()
+    sign_in(tab)
+    tab.evaluate("""(id) => {
+        requestOutcomes.set(id, {status: 'committed', action: 'reverse', payment_id: 'payment'});
+        balance = {...balance, enabled: false};
+    }""", retained_id)
+    tab.locator("#recover-payment").click()
+    tab.locator("#recovery-request-id").fill(retained_id)
+    tab.locator("#check-payment-request").click()
+    expect(tab.locator("#recovery-message")).to_contain_text("reversal completed")
+    expect(tab.locator("#fence-payment-request")).to_be_hidden()
+    expect(tab.locator("#settlement-result")).to_contain_text("paused")
+    assert tab.evaluate("requests.length") == 0
+    print("PASS blocked storage preserves exact retry through ambiguous denial and accepts a manual reversal ID while paused")
+    unavailable.close()
+    browser.close()

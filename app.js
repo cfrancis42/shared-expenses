@@ -108,6 +108,7 @@ async function initializeApp(user) {
     }
 
     currentProfile = profile;
+    pendingPayment = restorePendingPayment();
 
     await loadReferenceData();
 
@@ -115,14 +116,6 @@ async function initializeApp(user) {
         `Welcome, ${profile.full_name}`;
 
     $('purchase-date').value = localDate();
-
-    const today = new Date();
-
-    $('summary-start').value = localDate(
-        new Date(today.getFullYear(), today.getMonth(), 1)
-    );
-
-    $('summary-end').value = localDate(today);
 
     $('login-screen').hidden = true;
     $('app-screen').hidden = false;
@@ -462,39 +455,84 @@ async function getPurchases(start, end, ascending = false) {
    PURCHASE HISTORY
    ========================================== */
 
-async function loadHistory() {
-    message('history-message', 'Loading purchases...');
+let historyRequest = 0;
 
+async function loadHistory() {
+    const request = ++historyRequest;
+    const start = $('history-start').value;
+    const end = $('history-end').value;
+    const ascending = $('sort-order').value === 'asc';
+    message('history-message', 'Loading history...');
     $('purchase-list').replaceChildren();
 
     try {
-        const purchases = await getPurchases(
-            $('history-start').value,
-            $('history-end').value,
-            $('sort-order').value === 'asc'
-        );
+        const [purchases, paymentResult] = await Promise.all([
+            getPurchases(start, end, ascending),
+            getPayments(start, end).then(data => ({ data }), () => ({ data: [], failed: true }))
+        ]);
+        if (request !== historyRequest) return;
 
-        if (!purchases.length) {
-            message('history-message', 'No purchases found.');
-            return;
-        }
-
-        const total = purchases.reduce(
-            (sum, purchase) =>
-                sum + Math.round(Number(purchase.amount) * 100),
-            0
-        );
-
-        message(
-            'history-message',
-            `${purchases.length} purchases | Total: ${money(total / 100)}`
-        );
-
-        purchases.forEach(renderPurchase);
-
+        const rows = [
+            ...purchases.map(data => ({ date: data.purchase_date, data, render: renderPurchase })),
+            ...paymentResult.data.map(data => ({
+                date: data.payment_date, data, render: renderPayment
+            }))
+        ];
+        rows.sort((a, b) => (ascending ? 1 : -1) * a.date.localeCompare(b.date));
+        const total = purchases.reduce((sum, purchase) =>
+            sum + Math.round(Number(purchase.amount) * 100), 0);
+        message('history-message', `${purchases.length} purchases | Total: ${money(total / 100)}`
+            + (paymentResult.failed ? ' | Payments unavailable.' : ''));
+        rows.forEach(row => row.render(row.data));
     } catch (error) {
-        message('history-message', error.message, 'error');
+        if (request === historyRequest) message('history-message', error.message, 'error');
     }
+}
+
+async function getPayments(start, end) {
+    const payments = [];
+    let snapshot = null;
+    let cursor = null;
+    do {
+        const { data, error } = await db.rpc('v11_payment_history', {
+            date_start: start || null, date_end: end || null,
+            snapshot_event: snapshot, before_event: cursor, page_size: 100
+        });
+        if (error) throw error;
+        payments.push(...data.items);
+        snapshot = data.snapshot_event;
+        cursor = data.next_event;
+    } while (cursor);
+    return payments;
+}
+
+function renderPayment(payment) {
+    const card = element('article', undefined, 'purchase-card payment-card');
+    const heading = payment.action === 'reverse' ? 'Payment reversed' : 'Payment';
+    card.append(
+        element('strong', `${heading} · ${formatCents(payment.action === 'reverse'
+            ? payment.original_cents : payment.cents)}`),
+        element('div', `${personName(payment.payer)} → ${personName(payment.recipient)}`),
+        element('div', `${formatDate(payment.payment_date)} (UTC)`)
+    );
+    const audit = element('details');
+    const events = element('ol');
+    const actions = { record: 'Recorded', replace: 'Corrected', reverse: 'Reversed' };
+    for (const event of payment.events) {
+        const amount = event.action === 'reverse' ? '' : ` · ${formatCents(event.cents)}`;
+        const reason = event.reason ? ` · ${event.reason}` : '';
+        events.append(element('li', `${actions[event.action]}${amount} · ${personName(event.actor)}`
+            + ` · ${new Date(event.recorded_at).toLocaleString()}${reason}`));
+    }
+    audit.append(element('summary', 'Payment audit history'), events);
+    card.append(audit);
+    if (payment.action !== 'reverse' &&
+        (payment.entered_by === currentUser.id || currentProfile.role === 'admin')) {
+        const correct = element('button', 'Correct payment');
+        correct.addEventListener('click', () => openPayment(payment));
+        card.append(correct);
+    }
+    $('purchase-list').append(card);
 }
 
 function renderPurchase(purchase) {
@@ -675,20 +713,27 @@ async function deletePurchase(purchase) {
    EXPENSE SUMMARY AND 50/50 CALCULATIONS
    ========================================== */
 
-async function calculateSummary() {
-    $('summary-results').hidden = true;
+let summaryRequest = 0;
+let balanceRequestId = 0;
 
-    message('summary-message', 'Calculating...');
+async function calculateSummary() {
+    const request = ++summaryRequest;
+    const balanceId = ++balanceRequestId;
+    $('record-payment').disabled = true;
+    $('summary-results').hidden = false;
+    const spendingResults = document.querySelectorAll('[data-spending-result]');
+    spendingResults.forEach(node => { node.hidden = true; });
+    $('settlement-result').textContent = 'Loading outstanding balance…';
+    const balanceRequest = fetchBalance().catch(() => null).then(balance => {
+        if (balanceId === balanceRequestId) renderBalance(balance);
+    });
+    message('summary-message', 'Calculating purchase spending…');
 
     try {
         const start = $('summary-start').value;
         const end = $('summary-end').value;
-
-        if (!start || !end) {
-            throw new Error('Please select both dates.');
-        }
-
         const purchases = await getPurchases(start, end);
+        if (request !== summaryRequest) return;
 
         const totals = new Map(
             profiles.map(profile => [profile.id, 0])
@@ -734,50 +779,16 @@ async function calculateSummary() {
         $('individual-share').textContent =
             money(share / 100);
 
-        if (profiles.length === 2) {
-            const first = profiles[0];
-            const second = profiles[1];
+        const range = start || end
+            ? `${start ? formatDate(start) : 'Earliest'} – ${end ? formatDate(end) : 'Latest'}`
+            : 'All dates';
+        message('summary-message', `Purchase spending · ${purchases.length} purchases · ${range}`);
 
-            const difference =
-                totals.get(first.id) - totals.get(second.id);
-
-            const settlement = Math.round(
-                Math.abs(difference) / 2
-            );
-
-            if (settlement === 0) {
-                $('settlement-result').textContent =
-                    'No balance owed.';
-            } else if (difference > 0) {
-                $('settlement-result').textContent =
-                    `${second.full_name} owes ${first.full_name} ` +
-                    money(settlement / 100);
-            } else {
-                $('settlement-result').textContent =
-                    `${first.full_name} owes ${second.full_name} ` +
-                    money(settlement / 100);
-            }
-
-        } else if (profiles.length === 1) {
-            $('settlement-result').textContent =
-                `Second participant owes ${profiles[0].full_name} ` +
-                money(Math.round(share) / 100);
-
-        } else {
-            $('settlement-result').textContent =
-                'This app requires two participants.';
-        }
-
-        message(
-            'summary-message',
-            `${purchases.length} purchases | ` +
-            `${formatDate(start)} – ${formatDate(end)}`
-        );
-
-        $('summary-results').hidden = false;
-
+        spendingResults.forEach(node => { node.hidden = false; });
     } catch (error) {
-        message('summary-message', error.message, 'error');
+        if (request === summaryRequest) message('summary-message', error.message, 'error');
+    } finally {
+        await balanceRequest;
     }
 }
 
@@ -806,5 +817,331 @@ async function startApp() {
         message('login-message', error.message, 'error');
     }
 }
+
+let paymentDraft = null;
+let pendingPayment = null;
+let savingPayment = false;
+let openingPayment = false;
+
+function paymentStorageKey() {
+    return `v11-pending-payment:${currentUser.id}`;
+}
+
+function restorePendingPayment() {
+    try {
+        return JSON.parse(sessionStorage.getItem(paymentStorageKey()));
+    } catch {
+        return null;
+    }
+}
+
+function validPaymentRequestId(value) {
+    return typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(value);
+}
+
+function unidentifiedPaymentRequest() {
+    try {
+        const key = paymentStorageKey();
+        const oldMarker = localStorage.getItem(key);
+        if (validPaymentRequestId(oldMarker) && oldMarker !== pendingPayment?.request_id) return oldMarker;
+        for (let index = 0; index < localStorage.length; index++) {
+            const markerKey = localStorage.key(index);
+            if (!markerKey?.startsWith(key + ':')) continue;
+            const marker = markerKey.slice(key.length + 1);
+            if (validPaymentRequestId(marker) && marker !== pendingPayment?.request_id) return marker;
+        }
+    } catch {
+        // Request IDs can also be entered manually when storage is blocked.
+    }
+    return null;
+}
+
+function clearPaymentMarker(requestId) {
+    try {
+        const key = paymentStorageKey();
+        localStorage.removeItem(key + ':' + requestId);
+        if (localStorage.getItem(key) === requestId) localStorage.removeItem(key);
+    } catch {
+        // The authenticated outcome remains authoritative if storage is blocked.
+    }
+}
+
+function rememberPayment(request) {
+    const previous = pendingPayment;
+    pendingPayment = request;
+    try {
+        if (request) sessionStorage.setItem(paymentStorageKey(), JSON.stringify(request));
+        else sessionStorage.removeItem(paymentStorageKey());
+    } catch {
+        // In-memory retry remains available if session storage is blocked.
+    }
+    if (request) {
+        try {
+            localStorage.setItem(paymentStorageKey() + ':' + request.request_id, request.request_id);
+        } catch {
+            // The request ID is also visible for manual recovery.
+        }
+    } else if (previous) {
+        clearPaymentMarker(previous.request_id);
+    }
+}
+
+function formatCents(value) {
+    const absolute = BigInt(value);
+    return '$' + (absolute / 100n).toLocaleString('en-US')
+        + '.' + (absolute % 100n).toString().padStart(2, '0');
+}
+
+async function fetchBalance() {
+    const { data, error } = await db.rpc('v11_balance');
+    if (error) throw error;
+    return data;
+}
+
+function renderBalance(state) {
+    let result = 'Outstanding balance unavailable.';
+    if (state?.active) {
+        const balance = BigInt(state.balance);
+        const debtor = balance > 0n ? state.second_id : state.first_id;
+        const creditor = balance > 0n ? state.first_id : state.second_id;
+        result = balance === 0n ? 'No balance owed.'
+            : `${personName(debtor)} owes ${personName(creditor)} ${formatCents(balance < 0n ? -balance : balance)}`;
+        if (!state.enabled) result += ' Payment recording is paused.';
+    }
+    $('settlement-result').textContent = result;
+    const needsRecovery = unidentifiedPaymentRequest();
+    $('record-payment').textContent = pendingPayment ? 'Retry payment request'
+        : needsRecovery ? 'Recover Payment Request' : 'Record Payment';
+    $('record-payment').disabled = !needsRecovery && !pendingPayment &&
+        (!state?.active || !state.enabled || BigInt(state.balance) === 0n);
+}
+
+function setPaymentControls(disabled) {
+    $('payment-amount').disabled = disabled || !!pendingPayment;
+    $('payment-reason').disabled = disabled || !!pendingPayment;
+    $('reverse-payment').disabled = disabled || !!pendingPayment;
+    $('close-payment').disabled = disabled;
+    $('save-payment').disabled = disabled;
+    $('save-payment').textContent = pendingPayment ? 'Retry payment request' : 'Save payment';
+}
+
+async function openPayment(payment = null) {
+    if (openingPayment || $('payment-dialog').open || $('recovery-dialog').open) return;
+    if (!pendingPayment && unidentifiedPaymentRequest()) {
+        openRecovery();
+        return;
+    }
+    if (pendingPayment) {
+        $('payment-title').textContent = 'Retry Payment Request';
+        $('payment-request-id').value = pendingPayment.request_id;
+        $('payment-direction').textContent = `${personName(pendingPayment.payer)} · ${formatCents(pendingPayment.cents)}`;
+        $('payment-amount').value = formatCents(pendingPayment.cents).replace(/[$,]/g, '');
+        $('payment-reason-field').hidden = true;
+        $('reverse-payment').hidden = true;
+        message('payment-message', 'Confirm the outcome of the same payment request.');
+        setPaymentControls(false);
+        $('payment-dialog').showModal();
+        return;
+    }
+    openingPayment = true;
+    try {
+        const state = await fetchBalance();
+        const correction = !!payment;
+        const balance = state.active ? BigInt(state.balance) : 0n;
+        const payer = payment?.payer || (balance > 0n ? state.second_id : state.first_id);
+        const recipient = payer === state.first_id ? state.second_id : state.first_id;
+        const available = (payer === state.second_id ? balance : -balance)
+            + BigInt(payment?.cents || 0);
+        if (!state.enabled || (!correction && available <= 0n)) {
+            if (correction) message('history-message', 'Payment corrections are paused.', 'error');
+            else renderBalance(state);
+            return;
+        }
+        paymentDraft = { payment, payer, available, revision: state.revision, requestId: crypto.randomUUID() };
+        $('payment-request-id').value = paymentDraft.requestId;
+        $('payment-title').textContent = correction ? 'Correct Payment' : 'Record Payment';
+        $('payment-direction').textContent = `${personName(payer)} → ${personName(recipient)}`;
+        $('payment-amount').value = formatCents(payment?.cents || available).replace(/[$,]/g, '');
+        $('payment-reason').value = '';
+        $('payment-reason-field').hidden = !correction;
+        $('reverse-payment').hidden = !correction;
+        message('payment-message');
+        setPaymentControls(false);
+        $('payment-dialog').showModal();
+    } catch {
+        message(payment ? 'history-message' : 'summary-message', 'Payment service unavailable.', 'error');
+    } finally {
+        openingPayment = false;
+    }
+}
+
+async function submitPayment(reverse = false) {
+    if (savingPayment) return;
+    const retrying = !!pendingPayment;
+    if (!pendingPayment) {
+        if (unidentifiedPaymentRequest()) {
+            $('payment-dialog').close();
+            openRecovery();
+            return;
+        }
+        const { payment, payer, available, revision, requestId } = paymentDraft;
+        const amount = /^(\d+)(?:\.(\d{1,2}))?$/.exec($('payment-amount').value.trim());
+        const cents = reverse ? 0n : amount
+            ? BigInt(amount[1]) * 100n + BigInt((amount[2] || '').padEnd(2, '0'))
+            : 0n;
+        const reason = payment ? $('payment-reason').value.trim() : null;
+        if (!reverse && (cents <= 0n || cents > available)) {
+            message('payment-message', 'Enter a positive amount within the payable balance.', 'error');
+            return;
+        }
+        if (payment && !reason) {
+            message('payment-message', 'Enter a correction reason.', 'error');
+            return;
+        }
+        rememberPayment({
+            request_id: requestId, expected_revision: revision,
+            action: reverse ? 'reverse' : payment ? 'replace' : 'record',
+            payment_id: payment?.payment_id || null, payer, cents: cents.toString(), reason,
+            expected_event: payment?.event_version || null
+        });
+    }
+    savingPayment = true;
+    setPaymentControls(true);
+    try {
+        const { data, error } = await db.rpc('v11_write_payment', pendingPayment);
+        if (error) {
+            const definiteOutcome = ['PT409', 'PT410'].includes(error.code) ||
+                (!retrying && ['22023', '42501', '55000', '40001'].includes(error.code));
+            if (definiteOutcome) {
+                rememberPayment(null);
+                if (['40001', 'PT409', 'PT410'].includes(error.code) || !paymentDraft) {
+                    $('payment-dialog').close();
+                    if (!$('history-page').hidden) {
+                        await loadHistory();
+                        message('history-message', error.message, 'error');
+                    } else {
+                        await calculateSummary();
+                        message('summary-message', error.message, 'error');
+                    }
+                } else {
+                    paymentDraft.requestId = crypto.randomUUID();
+                    $('payment-request-id').value = paymentDraft.requestId;
+                    message('payment-message', error.message, 'error');
+                }
+                return;
+            }
+            throw error;
+        }
+        rememberPayment(null);
+        $('payment-dialog').close();
+        if (!$('history-page').hidden) await loadHistory();
+        if (!$('summary-page').hidden) {
+            ++balanceRequestId;
+            renderBalance(data);
+        }
+    } catch {
+        message('payment-message',
+            'Could not confirm the outcome. Retry this same request or keep its ID for recovery.', 'error');
+    } finally {
+        savingPayment = false;
+        setPaymentControls(false);
+    }
+}
+
+let checkingRecovery = false;
+let unresolvedRequest = null;
+
+function openRecovery() {
+    if ($('recovery-dialog').open) return;
+    const requestId = unidentifiedPaymentRequest() || pendingPayment?.request_id;
+    $('recovery-request-id').value = requestId || '';
+    resetRecoveryCheck();
+    $('recovery-dialog').showModal();
+    if (requestId) resolvePaymentRequest();
+}
+
+function resetRecoveryCheck() {
+    unresolvedRequest = null;
+    $('fence-payment-request').hidden = true;
+    message('recovery-message');
+}
+
+async function resolvePaymentRequest(fence = false) {
+    if (checkingRecovery) return;
+    const requestId = $('recovery-request-id').value.trim().toLowerCase();
+    if (!validPaymentRequestId(requestId)) {
+        message('recovery-message', 'Enter the original request ID.', 'error');
+        return;
+    }
+    if (fence && requestId !== unresolvedRequest) return;
+    checkingRecovery = true;
+    $('recovery-request-id').disabled = true;
+    $('check-payment-request').disabled = true;
+    $('fence-payment-request').disabled = true;
+    $('close-recovery').disabled = true;
+    try {
+        const { data, error } = await db.rpc('v11_resolve_request', { request_id: requestId, fence });
+        if (error) throw error;
+        if (data.status === 'unresolved') {
+            unresolvedRequest = requestId;
+            $('fence-payment-request').hidden = false;
+            message('recovery-message', 'This request has no confirmed outcome and may still be processing. Check again or prevent the original request from taking effect if it has not already completed.');
+        } else if (data.status === 'committed' || data.status === 'fenced') {
+            resetRecoveryCheck();
+            if (pendingPayment?.request_id === requestId) rememberPayment(null);
+            else clearPaymentMarker(requestId);
+            const actions = { record: 'payment', replace: 'correction', reverse: 'reversal' };
+            message('recovery-message', data.status === 'committed'
+                ? `The original ${actions[data.action] || 'request'} completed. Check the updated balance and History.`
+                : 'The original request cannot take effect. Review the current balance before submitting again.');
+            if (!$('history-page').hidden) await loadHistory();
+            if (!$('summary-page').hidden) await calculateSummary();
+        } else {
+            throw new Error('Unknown recovery outcome');
+        }
+    } catch {
+        message('recovery-message', 'Could not confirm the outcome. Keep the original ID and check again.', 'error');
+    } finally {
+        checkingRecovery = false;
+        $('recovery-request-id').disabled = false;
+        $('check-payment-request').disabled = false;
+        $('fence-payment-request').disabled = false;
+        $('close-recovery').disabled = false;
+    }
+}
+
+$('recover-payment').addEventListener('click', openRecovery);
+$('recover-history-payment').addEventListener('click', openRecovery);
+$('recover-payment-form').addEventListener('submit', event => {
+    event.preventDefault();
+    resolvePaymentRequest();
+});
+$('recovery-request-id').addEventListener('input', resetRecoveryCheck);
+$('fence-payment-request').addEventListener('click', () => resolvePaymentRequest(true));
+$('close-recovery').addEventListener('click', () => $('recovery-dialog').close());
+$('recovery-dialog').addEventListener('cancel', event => {
+    if (checkingRecovery) event.preventDefault();
+});
+$('copy-payment-request').addEventListener('click', async () => {
+    const field = $('payment-request-id');
+    try {
+        await navigator.clipboard.writeText(field.value);
+        message('payment-message', 'Request ID copied.');
+    } catch {
+        field.select();
+        message('payment-message', 'Copy the selected request ID.');
+    }
+});
+
+$('record-payment').addEventListener('click', () => openPayment());
+$('payment-form').addEventListener('submit', event => {
+    event.preventDefault();
+    submitPayment();
+});
+$('reverse-payment').addEventListener('click', () => submitPayment(true));
+$('close-payment').addEventListener('click', () => $('payment-dialog').close());
+$('payment-dialog').addEventListener('cancel', event => {
+    if (savingPayment) event.preventDefault();
+});
 
 startApp();
