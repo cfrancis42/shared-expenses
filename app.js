@@ -489,7 +489,7 @@ async function loadHistory() {
         message('history-message', `${purchases.length} purchases | Total: ${money(total / 100)}`
             + (paymentResult.failed ? ' | Payments unavailable.' : ''));
         rows.forEach(row => row.render(row.data));
-        if (recoveryMarker && !paymentResult.failed && !start && !end) {
+        if (recoveryMarker && !paymentResult.failed && paymentResult.data.length && !start && !end) {
             reviewedPaymentMarker = recoveryMarker;
             $('confirm-payment-review').disabled = false;
         }
@@ -1031,8 +1031,12 @@ async function submitPayment(reverse = false) {
 $('confirm-payment-review').addEventListener('click', () => {
     if ($('confirm-payment-review').disabled) return;
     if (reviewedPaymentMarker && lostPaymentRequest() === reviewedPaymentMarker) {
-        localStorage.removeItem(paymentStorageKey());
-        $('payment-recovery').hidden = true;
+        try {
+            localStorage.removeItem(paymentStorageKey());
+            $('payment-recovery').hidden = true;
+        } catch {
+            message('history-message', 'The recovery reminder could not be cleared.', 'error');
+        }
     } else {
         loadHistory();
     }

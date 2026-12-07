@@ -28,7 +28,8 @@ separate authorization.
   purchase writes to resume. Payment writes take the singleton before
   evaluating revision, amount and direction. Stable read-only balance RPCs
   use one statement snapshot for state and purchase totals. History uses a
-  newest-first keyset cursor pinned to a committed event watermark across pages. A correction also checks the event version so an older History
+  newest-first keyset cursor pinned to a committed event watermark across
+  pages. A correction also checks the event version so an older History
   card cannot silently replace newer work. Stale application quotes return
   PostgREST HTTP 409. Transactions using stronger isolation can receive native
   PostgreSQL serialization errors and must be retried as complete transactions.
@@ -37,10 +38,15 @@ separate authorization.
   paused. The browser retains an uncertain request in the current tab session.
   A separate local marker holds only the opaque request ID. If the tab is
   lost, the app opens unfiltered Payment History before accepting another
-  payment. Check recent entries and their audit details before acknowledging
-  the review. If the outcome is unclear, wait for the pending call to settle
-  or leave it unresolved. On a different browser or with storage disabled,
-  check History manually before recreating an uncertain request.
+  payment. Clear the reminder only after finding the matching payment or
+  correction. A missing entry can mean the request is still processing.
+  Leave uncertain outcomes unresolved. On a different browser or with storage
+  disabled, check History manually before recreating an uncertain request.
+  History review is a manual safeguard. The browser cannot correlate a lost
+  request with an entry or prove it never committed. If the request never
+  committed and there are no payment entries, the reminder stays unresolved
+  in that browser. Matching retries that keep the original request ID are the
+  database's idempotency guarantee.
 - The purchase revision advances on every purchase statement, including
   date-only changes, zero-row updates, and receipt edits. This conservative
   behavior can trigger a harmless stale quote. Those edits do not change the
@@ -52,10 +58,10 @@ separate authorization.
 1. Independently review the branch. Reconcile the exact hosted roles and
    routine grants, V2 isolation, source totals, and receipt object coverage.
    Verify that the Data API exposes only the invoker wrappers and exercise
-   receipt flows in an isolated Supabase stack. The checked-in tests use
-   synthetic Postgres roles, real local GoTrue access tokens through
-   PostgREST, and a Chromium API fixture. They do not exercise the hosted
-   configuration or the Storage server.
+   receipt flows in an isolated Supabase stack. The local checks do not
+   exercise the hosted configuration. Confirm exact production grants,
+   policy and trigger definitions, and REST/GraphQL schema exposure before
+   release.
 2. In a separately approved cutover, reconcile participant identities,
    signed whole-cent opening amount and prior settlements. The operator-only
    activation function snapshots the signed purchase imbalance under the
@@ -81,11 +87,26 @@ separate authorization.
 - Run `python tests/auth_api.py` on a local Docker engine to exercise real
   GoTrue password sign-in, PostgREST role and RLS enforcement, private schema
   denial, and concurrent payment RPCs. It uses an internal Docker network,
-  ephemeral synthetic users and no published ports.
+  ephemeral synthetic users and no published ports. The default ACL and V2
+  SQL files model the known metadata. Use `--v2-fixture` only with a locally
+  reviewed copy of the verified V2 candidate. Keep private source out of
+  this repository.
+- Run `python tests/storage_api.py` to exercise the real V1 purchase form,
+  private signed receipt reads, and synthetic database and object restoration.
+  The logical restore uses a separate database and Storage object directory
+  in the same disposable PostgreSQL cluster. For the pinned file backend,
+  preserve extended file attributes along with object bytes. The rehearsal
+  compares the signed restored response with the source SHA-256.
+- On low-disk Docker VFS, set `V11_STORAGE_VFS=1` for either service suite.
+  The opt-in fallback mounts only the pinned image roots read-only and runs
+  the services on loopback in one internal-network container, with temporary
+  writable paths. It does not publish ports.
 - Run `python tests/ui.py` with Python Playwright and Chromium. Set
   `CHROMIUM` if the executable is elsewhere. The browser intercepts every
   request and loads the real frontend with synthetic Auth, data and Storage
-  responses.
+  responses. It uses two actual tabs to exercise the shared recovery marker,
+  simulates a backend commit becoming visible after the sender tab closes,
+  and verifies same-tab retry with browser storage blocked.
 - Run `node --check app.js` and `git diff --check` for syntax and patch checks.
 
 Reference documentation reviewed before development includes Supabase's

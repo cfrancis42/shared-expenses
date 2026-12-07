@@ -183,8 +183,8 @@
 
             <p id="history-message" role="status"></p>
             <div id="payment-recovery" hidden>
-                <p>A previous payment request may have completed. Check recent payments and their audit details before submitting it again. If you cannot confirm the outcome, leave the request unresolved.</p>
-                <button type="button" id="confirm-payment-review" disabled>I checked Payment History</button>
+                <p>A previous payment request may have completed. Find the matching payment or correction in History before clearing the reminder. A request may still be processing even if no entry is visible. If you cannot confirm the outcome, leave the request unresolved.</p>
+                <button type="button" id="confirm-payment-review" disabled>I found the matching entry</button>
             </div>
 
             <div id="purchase-list"></div>
@@ -238,6 +238,7 @@
             <form id="payment-form">
                 <h2 id="payment-title">Record Payment</h2>
                 <p id="payment-direction"></p>
+                <p id="payment-retry-help">If you lost the tab after submitting a payment, check History before recording it again.</p>
                 <label for="payment-amount">Amount in USD</label>
                 <input id="payment-amount" inputmode="decimal" required>
                 <div id="payment-reason-field" hidden>

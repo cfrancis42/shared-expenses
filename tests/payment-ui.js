@@ -194,6 +194,8 @@ async function runUiChecks() {
     document.body.dataset.tests = `passed-${checks}`;
 }
 
-addEventListener('DOMContentLoaded', () => runUiChecks().catch(error => {
-    document.body.dataset.tests = `failed: ${error.message}`;
-}));
+if (!location.search) {
+    addEventListener('DOMContentLoaded', () => runUiChecks().catch(error => {
+        document.body.dataset.tests = `failed: ${error.message}`;
+    }));
+}

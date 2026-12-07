@@ -14,6 +14,9 @@ second = "00000000-0000-0000-0000-000000000002"
 v2_only = "00000000-0000-0000-0000-000000000003"
 purchase = "10000000-0000-0000-0000-000000000001"
 checks = 0
+POSTGRES_IMAGE = (
+    "postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73"
+)
 
 
 def run(command, source=None):
@@ -142,7 +145,7 @@ try:
     run(docker + [
         "run", "-d", "--name", container, "--network", "none",
         "--tmpfs", "/var/lib/postgresql/data",
-        "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:17-alpine",
+        "-e", "POSTGRES_HOST_AUTH_METHOD=trust", POSTGRES_IMAGE,
         "postgres", "-c", "listen_addresses="
     ])
     for _ in range(100):
