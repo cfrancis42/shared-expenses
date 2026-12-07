@@ -159,7 +159,21 @@ try:
         raise AssertionError("PostgreSQL startup timed out")
 
     sql((root / "tests/synthetic-baseline.sql").read_text())
-    sql((root / "database/payments.sql").read_text())
+    migration = (root / "database/payments.sql").read_text()
+    sql("UPDATE public.purchases SET split_percentage=60")
+    denied("migration aborts on an unexpected historical split", migration, "23514")
+    check("migration failure leaves purchase data and migration state untouched",
+          sql("SELECT split_percentage::text FROM public.purchases") == "60" and
+          sql("SELECT to_regnamespace('v11_payments') IS NULL") == "t")
+    sql("UPDATE public.purchases SET split_percentage=50")
+    sql(migration)
+    denied("admin cannot update a purchase to an unequal split", as_user(first,
+           f"UPDATE public.purchases SET split_percentage=75 WHERE id='{purchase}'"), "23514")
+    denied("authenticated legacy insert cannot specify an unequal split", as_user(second,
+           f"INSERT INTO public.purchases(purchase_date,amount,paid_by,entered_by,split_percentage) "
+           f"VALUES ('2025-01-01',1,'{second}','{second}',40)"), "23514")
+    check("legacy edit retaining a 50/50 split remains writable", sql(as_user(first,
+          f"UPDATE public.purchases SET split_percentage=50 WHERE id='{purchase}' RETURNING split_percentage")) == "50")
     check("inactive migration preserves purchase and receipt reference",
           not state()["active"] and sql("SELECT receipt_path FROM public.purchases") == "synthetic/receipt.png")
     denied("inactive write", as_user(first, request(state()["revision"], second, 1)), "55000")
@@ -173,7 +187,11 @@ try:
     activate = f"SELECT v11_payments.activate('{first}','{second}',1200);"
     edit_purchase = lambda amount: f"UPDATE public.purchases SET amount={amount} WHERE id='{purchase}';"
     sql(edit_purchase("99.00"))
-    barrier("BEGIN;" + as_user(first, edit_purchase("100.00")), activate)
+    staged_activation = ("BEGIN;" + activate + "UPDATE v11_payments.state "
+                         "SET writes_enabled=false,revision=revision+1; COMMIT;")
+    barrier("BEGIN;" + as_user(first, edit_purchase("100.00")), staged_activation)
+    check("staged activation publishes a reconciled balance while recording stays paused",
+          state()["active"] and not state()["enabled"] and state()["balance"] == "1200")
     check("activation drains earlier purchase DML and captures its committed amount",
           sql("SELECT purchase_baseline FROM v11_payments.state") == "10000.00")
     # Fresh fixture state is restored solely to exercise the opposite cutover order.
@@ -314,6 +332,59 @@ try:
     check("1,000 timestamp-tied fixtures paginate without gaps or repeats",
           len(ids) == len(set(ids)) == 1004)
     print(f"History benchmark: {len(ids)} payments in {time.monotonic() - started:.2f}s via local psql")
+
+    def resolution_sql(code, fence=False):
+        return f"SELECT public.v11_resolve_request('{code}',{str(fence).lower()})"
+
+    def resolve(actor, code, fence=False):
+        return json.loads(sql(as_user(actor, resolution_sql(code, fence))))
+
+    unknown = uuid.uuid4()
+    denied("anonymous recovery lookup denied", "SET ROLE anon;" + resolution_sql(unknown), "42501")
+    denied("V2-only recovery fencing denied", as_user(v2_only, resolution_sql(unknown, True)), "42501")
+    denied("private fence table cannot be queried directly",
+           as_user(first, "SELECT * FROM v11_payments.request_fences"), "42501")
+    check("absent lookup remains unresolved and does not reserve the request",
+          resolve(first, unknown) == {"status": "unresolved"})
+    waiting_request = as_user(first, request(state()["revision"], first, 2, request_id=unknown))
+    original_balance = state()["balance"]
+    try:
+        barrier("BEGIN;" + as_user(first, resolution_sql(unknown, True)), waiting_request)
+    except subprocess.CalledProcessError as error:
+        check("concurrent fence wins against delayed write", " PT410:" in error.stderr)
+    else:
+        raise AssertionError("Fenced request committed")
+    check("fence is durable, idempotent and has no payment effect", state()["balance"] == original_balance
+          and resolve(first, unknown) == resolve(first, unknown, True) == {"status": "fenced"})
+
+    committed = uuid.uuid4()
+    pending = as_user(first, request(state()["revision"], first, 2, request_id=committed))
+    response = json.loads(barrier("BEGIN;" + pending, as_user(first, resolution_sql(committed, True))))
+    check("write wins before concurrent fence and retains its original outcome",
+          response["status"] == "committed" and response["action"] == "record"
+          and resolve(first, committed) == response)
+    check("another member cannot recover or stop the original actor's request",
+          resolve(second, committed) == {"status": "unresolved"}
+          and resolve(second, committed, True) == {"status": "fenced"}
+          and resolve(first, committed) == response)
+
+    target = response["payment_id"]
+    correction = uuid.uuid4()
+    write(first, first, 1, action="replace", payment=target,
+          reason="Synthetic corrected recovery", version=event_version(target), request_id=correction)
+    reversal = uuid.uuid4()
+    write(first, first, 0, action="reverse", payment=target,
+          reason="Synthetic reversed recovery", version=event_version(target), request_id=reversal)
+    check("recovery identifies original correction and reversal independently",
+          resolve(first, correction) == {"status": "committed", "payment_id": target, "action": "replace"}
+          and resolve(first, reversal) == {"status": "committed", "payment_id": target, "action": "reverse"})
+    sql("UPDATE v11_payments.state SET writes_enabled=false, revision=revision+1")
+    check("paused matching replay and lookup preserve outcome without changing ledger",
+          json.loads(sql(pending))["payment_id"] == target and resolve(first, committed) == response
+          and state()["balance"] == original_balance)
+    check("explicit recovery fence still works when writes are paused",
+          resolve(first, uuid.uuid4(), True) == {"status": "fenced"})
+    denied("fenced request stays rejected while paused", waiting_request, "PT410")
 
     print(f"{checks} PostgreSQL assertions passed")
 finally:

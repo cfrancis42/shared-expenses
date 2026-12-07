@@ -60,35 +60,55 @@ with sync_playwright() as playwright:
     request_id = sender.evaluate("requests[0].request_id")
     peer.locator("#payment-amount").fill("3.00")
     peer.locator("#save-payment").click()
-    expect(peer.locator("#payment-message")).to_contain_text("previous payment request")
+    expect(peer.locator("#recovery-dialog")).to_be_visible()
+    expect(peer.locator("#recovery-message")).to_contain_text("still be processing")
     assert peer.evaluate("requests.length") == 0, "A second live tab submitted despite the marker"
     sender.close()
 
     recovered = context.new_page()
     sign_in(recovered)
-    expect(recovered.locator("#record-payment")).to_have_text("Check Payment History")
-    recovered.evaluate("window.laterPayment = syntheticPayments.pop()")
+    expect(recovered.locator("#record-payment")).to_have_text("Recover Payment Request")
     recovered.locator("#record-payment").click()
-    expect(recovered.locator("#history-message")).to_contain_text("purchases")
-    expect(recovered.locator("#payment-recovery")).to_contain_text("still be processing")
-    expect(recovered.locator("#confirm-payment-review")).to_be_disabled()
-    assert recovered.evaluate("localStorage.getItem(paymentStorageKey())") == request_id
-    recovered.evaluate("""syntheticPayments.push({
-        ...window.laterPayment, payment_id: 'unrelated', cents: '900'
-    })""")
-    recovered.locator("#clear-history").click()
-    expect(recovered.locator("#confirm-payment-review")).to_be_enabled()
-    expect(recovered.locator("#payment-recovery")).to_contain_text("matching payment or correction")
-    # An unrelated row is not proof of the lost request's outcome. Leave the
-    # reminder in place until the matching entry becomes visible.
-    assert recovered.evaluate("localStorage.getItem(paymentStorageKey())") == request_id
-    recovered.evaluate("syntheticPayments.push(window.laterPayment)")
-    recovered.locator("#clear-history").click()
-    expect(recovered.locator("#confirm-payment-review")).to_be_enabled()
-    expect(recovered.locator("#confirm-payment-review")).to_have_text("I found the matching entry")
-    recovered.locator("#confirm-payment-review").click()
-    assert recovered.evaluate("requests.length === 0 && !localStorage.getItem(paymentStorageKey())")
-    print("PASS cross-tab guard and delayed-commit History recovery after closing the sender tab")
+    expect(recovered.locator("#recovery-request-id")).to_have_value(request_id)
+    expect(recovered.locator("#recovery-message")).to_contain_text("still be processing")
+    assert recovered.evaluate("(id) => localStorage.getItem(paymentStorageKey() + ':' + id)", request_id) == request_id
+
+    # Unrelated History already exists. Only an outcome for the exact ID can clear its marker.
+    recovered.evaluate("""(id) => requestOutcomes.set(id, {
+        status: 'committed', action: 'record', payment_id: 'delayed'
+    })""", request_id)
+    recovered.locator("#fence-payment-request").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("payment completed")
+    assert recovered.evaluate("(id) => recoveryCalls.at(-1).request_id === id && recoveryCalls.at(-1).fence", request_id)
+    assert recovered.evaluate("(id) => !localStorage.getItem(paymentStorageKey() + ':' + id)", request_id)
+    assert recovered.evaluate("requests.length") == 0
+    recovered.locator("#close-recovery").click()
+
+    # Distinct outstanding IDs remain tracked when two tabs race to submit.
+    waiting_id, other_id = recovered.evaluate("""() => {
+        const ids = [crypto.randomUUID(), crypto.randomUUID()];
+        for (const id of ids) localStorage.setItem(paymentStorageKey() + ':' + id, id);
+        return ids;
+    }""")
+    recovered.locator("#recover-payment").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("still be processing")
+    recovered.locator("#recovery-request-id").fill(waiting_id)
+    expect(recovered.locator("#fence-payment-request")).to_be_hidden()
+    recovered.locator("#check-payment-request").click()
+    expect(recovered.locator("#fence-payment-request")).to_be_visible()
+    recovered.locator("#fence-payment-request").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("cannot take effect")
+    assert recovered.evaluate("(id) => requestOutcomes.get(id).status", waiting_id) == "fenced"
+    assert recovered.evaluate("(id) => localStorage.getItem(paymentStorageKey() + ':' + id)", other_id) == other_id
+    recovered.locator("#close-recovery").click()
+    recovered.locator("#recover-payment").click()
+    expect(recovered.locator("#recovery-request-id")).to_have_value(other_id)
+    expect(recovered.locator("#recovery-message")).to_contain_text("still be processing")
+    recovered.locator("#fence-payment-request").click()
+    expect(recovered.locator("#recovery-message")).to_contain_text("cannot take effect")
+    recovered.locator("#close-recovery").click()
+    expect(recovered.locator("#record-payment")).to_have_text("Record Payment")
+    print("PASS cross-tab guard, delayed authenticated outcomes, and fencing without losing another marker")
     context.close()
 
     unavailable = browser.new_context(service_workers="block")
@@ -101,12 +121,40 @@ with sync_playwright() as playwright:
     tab = unavailable.new_page()
     sign_in(tab)
     tab.locator("#record-payment").click()
-    expect(tab.locator("#payment-retry-help")).to_contain_text("check History")
+    expect(tab.locator("#payment-retry-help")).to_contain_text("Keep this request ID")
+    retained_id = tab.locator("#payment-request-id").input_value()
     tab.locator("#save-payment").click()
     expect(tab.locator("#payment-message")).to_contain_text("Retry this same request")
+    tab.evaluate("""() => {
+        const original = db.rpc.bind(db);
+        db.rpc = (name, args) => {
+            db.rpc = original;
+            requests.push(args);
+            return { error: { code: '42501', message: 'Temporary authorization failure' } };
+        };
+    }""")
+    tab.locator("#save-payment").click()
+    expect(tab.locator("#payment-dialog")).to_be_visible()
+    expect(tab.locator("#payment-message")).to_contain_text("Retry this same request")
+    assert tab.evaluate("(id) => pendingPayment.request_id === id", retained_id)
     tab.locator("#save-payment").click()
     expect(tab.locator("#payment-dialog")).to_be_hidden()
-    assert tab.evaluate("requests.length === 2 && requests[0].request_id === requests[1].request_id")
-    print("PASS blocked storage preserves same-tab in-memory retry and displays manual recovery guidance")
+    assert tab.evaluate("requests.length === 3 && requests.every(request => request.request_id === requests[0].request_id)")
+    assert tab.evaluate("(id) => requests[0].request_id === id", retained_id)
+    tab.close()
+    tab = unavailable.new_page()
+    sign_in(tab)
+    tab.evaluate("""(id) => {
+        requestOutcomes.set(id, {status: 'committed', action: 'reverse', payment_id: 'payment'});
+        balance = {...balance, enabled: false};
+    }""", retained_id)
+    tab.locator("#recover-payment").click()
+    tab.locator("#recovery-request-id").fill(retained_id)
+    tab.locator("#check-payment-request").click()
+    expect(tab.locator("#recovery-message")).to_contain_text("reversal completed")
+    expect(tab.locator("#fence-payment-request")).to_be_hidden()
+    expect(tab.locator("#settlement-result")).to_contain_text("paused")
+    assert tab.evaluate("requests.length") == 0
+    print("PASS blocked storage preserves exact retry through ambiguous denial and accepts a manual reversal ID while paused")
     unavailable.close()
     browser.close()

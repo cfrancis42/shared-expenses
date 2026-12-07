@@ -1,5 +1,10 @@
 BEGIN;
 
+-- Validate existing data while installing the constraint. A violation aborts
+-- the entire migration so historical amounts are never rewritten here.
+ALTER TABLE public.purchases ADD CONSTRAINT v11_purchases_even_split
+    CHECK (split_percentage IS NOT NULL AND split_percentage = 50);
+
 CREATE SCHEMA v11_payments;
 REVOKE ALL ON SCHEMA v11_payments FROM PUBLIC, anon, authenticated, service_role;
 GRANT USAGE ON SCHEMA v11_payments TO authenticated;
@@ -38,6 +43,13 @@ CREATE INDEX payments_history_order ON v11_payments.events(recorded_at DESC, seq
     WHERE action = 'record';
 CREATE INDEX payments_event_order ON v11_payments.events(payment_id, sequence DESC);
 
+CREATE TABLE v11_payments.request_fences (
+    actor uuid NOT NULL,
+    request_id uuid NOT NULL,
+    PRIMARY KEY (actor, request_id)
+);
+
+ALTER TABLE v11_payments.request_fences ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v11_payments.state ENABLE ROW LEVEL SECURITY;
 ALTER TABLE v11_payments.events ENABLE ROW LEVEL SECURITY;
 
@@ -198,6 +210,45 @@ BEGIN
 END
 $$;
 
+-- An absent lookup is informational. An explicit fence serializes with the
+-- writer and either returns its committed outcome or prevents any future use.
+CREATE FUNCTION v11_payments.resolve_request(request_id uuid, fence boolean)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
+DECLARE s v11_payments.state;
+DECLARE caller_id uuid := auth.uid();
+DECLARE outcome jsonb;
+BEGIN
+    IF $1 IS NULL OR $2 IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'A recovery code is required.';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = caller_id) THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'V1 membership required.';
+    END IF;
+    IF $2 THEN
+        LOCK TABLE public.purchases IN ACCESS SHARE MODE;
+        SELECT * INTO STRICT s FROM v11_payments.state FOR UPDATE;
+    ELSE
+        SELECT * INTO STRICT s FROM v11_payments.state;
+    END IF;
+    PERFORM v11_payments.member(s);
+
+    SELECT jsonb_build_object('status', 'committed', 'payment_id', e.payment_id, 'action', e.action)
+    INTO outcome FROM v11_payments.events e WHERE e.actor = caller_id AND e.request_id = $1;
+    IF FOUND THEN RETURN outcome; END IF;
+    IF EXISTS (SELECT 1 FROM v11_payments.request_fences f
+               WHERE f.actor = caller_id AND f.request_id = $1) THEN
+        RETURN jsonb_build_object('status', 'fenced');
+    END IF;
+    IF NOT $2 THEN RETURN jsonb_build_object('status', 'unresolved'); END IF;
+
+    INSERT INTO v11_payments.request_fences(actor, request_id) VALUES (caller_id, $1);
+    -- Advance the locked row so a writer with an older transaction snapshot
+    -- cannot miss the fence, even under REPEATABLE READ or SERIALIZABLE.
+    UPDATE v11_payments.state SET revision = revision + 1;
+    RETURN jsonb_build_object('status', 'fenced');
+END
+$$;
+
 CREATE FUNCTION v11_payments.write_payment(
     request_id uuid, expected_revision bigint, action text, payment_id uuid,
     payer uuid, cents numeric, reason text, expected_event bigint
@@ -230,6 +281,10 @@ BEGIN
             RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'Request ID already used.';
         END IF;
         RETURN v11_payments.snapshot(s) || jsonb_build_object('payment_id', prior.payment_id);
+    END IF;
+    IF EXISTS (SELECT 1 FROM v11_payments.request_fences f
+               WHERE f.actor = caller_id AND f.request_id = $1) THEN
+        RAISE EXCEPTION USING ERRCODE = 'PT410', MESSAGE = 'This payment request was stopped.';
     END IF;
     IF NOT s.writes_enabled THEN
         RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'Payment recording is paused.';
@@ -277,6 +332,7 @@ REVOKE ALL ON ALL TABLES IN SCHEMA v11_payments FROM PUBLIC, anon, authenticated
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA v11_payments FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA v11_payments FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION v11_payments.read_balance(), v11_payments.history(date,date,bigint,bigint,integer),
+    v11_payments.resolve_request(uuid,boolean),
     v11_payments.write_payment(uuid,bigint,text,uuid,uuid,numeric,text,bigint) TO authenticated;
 
 CREATE FUNCTION public.v11_balance() RETURNS jsonb
@@ -294,10 +350,15 @@ CREATE FUNCTION public.v11_write_payment(
     SELECT v11_payments.write_payment($1,$2,$3,$4,$5,$6,$7,$8)
 $$;
 
-REVOKE ALL ON FUNCTION public.v11_balance(), public.v11_payment_history(date,date,bigint,bigint,integer),
+CREATE FUNCTION public.v11_resolve_request(request_id uuid, fence boolean)
+RETURNS jsonb LANGUAGE sql SET search_path = '' AS $$
+    SELECT v11_payments.resolve_request($1,$2)
+$$;
+
+REVOKE ALL ON FUNCTION public.v11_resolve_request(uuid,boolean), public.v11_balance(), public.v11_payment_history(date,date,bigint,bigint,integer),
     public.v11_write_payment(uuid,bigint,text,uuid,uuid,numeric,text,bigint)
     FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.v11_balance(), public.v11_payment_history(date,date,bigint,bigint,integer),
+GRANT EXECUTE ON FUNCTION public.v11_resolve_request(uuid,boolean), public.v11_balance(), public.v11_payment_history(date,date,bigint,bigint,integer),
     public.v11_write_payment(uuid,bigint,text,uuid,uuid,numeric,text,bigint) TO authenticated;
 
 COMMIT;

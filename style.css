@@ -383,7 +383,8 @@ button:focus-visible {
     border-inline-start: 4px solid #6371a4;
 }
 
-#payment-dialog {
+#payment-dialog,
+#recovery-dialog {
     width: min(28rem, 90vw);
     box-sizing: border-box;
     border: 1px solid #acb5ce;
@@ -391,6 +392,7 @@ button:focus-visible {
     padding: 1.25rem;
 }
 
-#payment-dialog::backdrop {
+#payment-dialog::backdrop,
+#recovery-dialog::backdrop {
     background: rgb(0 0 0 / 45%);
 }

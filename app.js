@@ -456,17 +456,12 @@ async function getPurchases(start, end, ascending = false) {
    ========================================== */
 
 let historyRequest = 0;
-let reviewedPaymentMarker = null;
 
 async function loadHistory() {
     const request = ++historyRequest;
     const start = $('history-start').value;
     const end = $('history-end').value;
     const ascending = $('sort-order').value === 'asc';
-    const recoveryMarker = lostPaymentRequest();
-    reviewedPaymentMarker = null;
-    $('payment-recovery').hidden = !recoveryMarker;
-    $('confirm-payment-review').disabled = true;
     message('history-message', 'Loading history...');
     $('purchase-list').replaceChildren();
 
@@ -489,10 +484,6 @@ async function loadHistory() {
         message('history-message', `${purchases.length} purchases | Total: ${money(total / 100)}`
             + (paymentResult.failed ? ' | Payments unavailable.' : ''));
         rows.forEach(row => row.render(row.data));
-        if (recoveryMarker && !paymentResult.failed && paymentResult.data.length && !start && !end) {
-            reviewedPaymentMarker = recoveryMarker;
-            $('confirm-payment-review').disabled = false;
-        }
     } catch (error) {
         if (request === historyRequest) message('history-message', error.message, 'error');
     }
@@ -844,12 +835,34 @@ function restorePendingPayment() {
     }
 }
 
-function lostPaymentRequest() {
+function validPaymentRequestId(value) {
+    return typeof value === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(value);
+}
+
+function unidentifiedPaymentRequest() {
     try {
-        const marker = localStorage.getItem(paymentStorageKey());
-        return marker && marker !== pendingPayment?.request_id ? marker : null;
+        const key = paymentStorageKey();
+        const oldMarker = localStorage.getItem(key);
+        if (validPaymentRequestId(oldMarker) && oldMarker !== pendingPayment?.request_id) return oldMarker;
+        for (let index = 0; index < localStorage.length; index++) {
+            const markerKey = localStorage.key(index);
+            if (!markerKey?.startsWith(key + ':')) continue;
+            const marker = markerKey.slice(key.length + 1);
+            if (validPaymentRequestId(marker) && marker !== pendingPayment?.request_id) return marker;
+        }
     } catch {
-        return null;
+        // Request IDs can also be entered manually when storage is blocked.
+    }
+    return null;
+}
+
+function clearPaymentMarker(requestId) {
+    try {
+        const key = paymentStorageKey();
+        localStorage.removeItem(key + ':' + requestId);
+        if (localStorage.getItem(key) === requestId) localStorage.removeItem(key);
+    } catch {
+        // The authenticated outcome remains authoritative if storage is blocked.
     }
 }
 
@@ -862,13 +875,14 @@ function rememberPayment(request) {
     } catch {
         // In-memory retry remains available if session storage is blocked.
     }
-    try {
-        if (request) localStorage.setItem(paymentStorageKey(), request.request_id);
-        else if (previous?.request_id === localStorage.getItem(paymentStorageKey())) {
-            localStorage.removeItem(paymentStorageKey());
+    if (request) {
+        try {
+            localStorage.setItem(paymentStorageKey() + ':' + request.request_id, request.request_id);
+        } catch {
+            // The request ID is also visible for manual recovery.
         }
-    } catch {
-        // The recovery marker is optional when browser storage is blocked.
+    } else if (previous) {
+        clearPaymentMarker(previous.request_id);
     }
 }
 
@@ -895,10 +909,10 @@ function renderBalance(state) {
         if (!state.enabled) result += ' Payment recording is paused.';
     }
     $('settlement-result').textContent = result;
-    const needsHistory = lostPaymentRequest();
-    $('record-payment').textContent = needsHistory ? 'Check Payment History'
-        : pendingPayment ? 'Retry payment request' : 'Record Payment';
-    $('record-payment').disabled = !needsHistory && !pendingPayment &&
+    const needsRecovery = unidentifiedPaymentRequest();
+    $('record-payment').textContent = pendingPayment ? 'Retry payment request'
+        : needsRecovery ? 'Recover Payment Request' : 'Record Payment';
+    $('record-payment').disabled = !needsRecovery && !pendingPayment &&
         (!state?.active || !state.enabled || BigInt(state.balance) === 0n);
 }
 
@@ -912,16 +926,14 @@ function setPaymentControls(disabled) {
 }
 
 async function openPayment(payment = null) {
-    if (openingPayment || $('payment-dialog').open) return;
-    if (lostPaymentRequest()) {
-        $('history-start').value = '';
-        $('history-end').value = '';
-        $('sort-order').value = 'desc';
-        showPage('history-page');
+    if (openingPayment || $('payment-dialog').open || $('recovery-dialog').open) return;
+    if (!pendingPayment && unidentifiedPaymentRequest()) {
+        openRecovery();
         return;
     }
     if (pendingPayment) {
         $('payment-title').textContent = 'Retry Payment Request';
+        $('payment-request-id').value = pendingPayment.request_id;
         $('payment-direction').textContent = `${personName(pendingPayment.payer)} · ${formatCents(pendingPayment.cents)}`;
         $('payment-amount').value = formatCents(pendingPayment.cents).replace(/[$,]/g, '');
         $('payment-reason-field').hidden = true;
@@ -945,7 +957,8 @@ async function openPayment(payment = null) {
             else renderBalance(state);
             return;
         }
-        paymentDraft = { payment, payer, available, revision: state.revision };
+        paymentDraft = { payment, payer, available, revision: state.revision, requestId: crypto.randomUUID() };
+        $('payment-request-id').value = paymentDraft.requestId;
         $('payment-title').textContent = correction ? 'Correct Payment' : 'Record Payment';
         $('payment-direction').textContent = `${personName(payer)} → ${personName(recipient)}`;
         $('payment-amount').value = formatCents(payment?.cents || available).replace(/[$,]/g, '');
@@ -964,12 +977,14 @@ async function openPayment(payment = null) {
 
 async function submitPayment(reverse = false) {
     if (savingPayment) return;
-    if (lostPaymentRequest()) {
-        message('payment-message', 'Check Payment History for the previous payment request first.', 'error');
-        return;
-    }
+    const retrying = !!pendingPayment;
     if (!pendingPayment) {
-        const { payment, payer, available, revision } = paymentDraft;
+        if (unidentifiedPaymentRequest()) {
+            $('payment-dialog').close();
+            openRecovery();
+            return;
+        }
+        const { payment, payer, available, revision, requestId } = paymentDraft;
         const amount = /^(\d+)(?:\.(\d{1,2}))?$/.exec($('payment-amount').value.trim());
         const cents = reverse ? 0n : amount
             ? BigInt(amount[1]) * 100n + BigInt((amount[2] || '').padEnd(2, '0'))
@@ -984,7 +999,7 @@ async function submitPayment(reverse = false) {
             return;
         }
         rememberPayment({
-            request_id: crypto.randomUUID(), expected_revision: revision,
+            request_id: requestId, expected_revision: revision,
             action: reverse ? 'reverse' : payment ? 'replace' : 'record',
             payment_id: payment?.payment_id || null, payer, cents: cents.toString(), reason,
             expected_event: payment?.event_version || null
@@ -995,9 +1010,11 @@ async function submitPayment(reverse = false) {
     try {
         const { data, error } = await db.rpc('v11_write_payment', pendingPayment);
         if (error) {
-            if (['22023', '42501', '55000', '40001', 'PT409'].includes(error.code)) {
+            const definiteOutcome = ['PT409', 'PT410'].includes(error.code) ||
+                (!retrying && ['22023', '42501', '55000', '40001'].includes(error.code));
+            if (definiteOutcome) {
                 rememberPayment(null);
-                if (['40001', 'PT409'].includes(error.code) || !paymentDraft) {
+                if (['40001', 'PT409', 'PT410'].includes(error.code) || !paymentDraft) {
                     $('payment-dialog').close();
                     if (!$('history-page').hidden) {
                         await loadHistory();
@@ -1007,6 +1024,8 @@ async function submitPayment(reverse = false) {
                         message('summary-message', error.message, 'error');
                     }
                 } else {
+                    paymentDraft.requestId = crypto.randomUUID();
+                    $('payment-request-id').value = paymentDraft.requestId;
                     message('payment-message', error.message, 'error');
                 }
                 return;
@@ -1021,24 +1040,96 @@ async function submitPayment(reverse = false) {
             renderBalance(data);
         }
     } catch {
-        message('payment-message', 'Could not confirm the outcome. Retry this same request.', 'error');
+        message('payment-message',
+            'Could not confirm the outcome. Retry this same request or keep its ID for recovery.', 'error');
     } finally {
         savingPayment = false;
         setPaymentControls(false);
     }
 }
 
-$('confirm-payment-review').addEventListener('click', () => {
-    if ($('confirm-payment-review').disabled) return;
-    if (reviewedPaymentMarker && lostPaymentRequest() === reviewedPaymentMarker) {
-        try {
-            localStorage.removeItem(paymentStorageKey());
-            $('payment-recovery').hidden = true;
-        } catch {
-            message('history-message', 'The recovery reminder could not be cleared.', 'error');
+let checkingRecovery = false;
+let unresolvedRequest = null;
+
+function openRecovery() {
+    if ($('recovery-dialog').open) return;
+    const requestId = unidentifiedPaymentRequest() || pendingPayment?.request_id;
+    $('recovery-request-id').value = requestId || '';
+    resetRecoveryCheck();
+    $('recovery-dialog').showModal();
+    if (requestId) resolvePaymentRequest();
+}
+
+function resetRecoveryCheck() {
+    unresolvedRequest = null;
+    $('fence-payment-request').hidden = true;
+    message('recovery-message');
+}
+
+async function resolvePaymentRequest(fence = false) {
+    if (checkingRecovery) return;
+    const requestId = $('recovery-request-id').value.trim().toLowerCase();
+    if (!validPaymentRequestId(requestId)) {
+        message('recovery-message', 'Enter the original request ID.', 'error');
+        return;
+    }
+    if (fence && requestId !== unresolvedRequest) return;
+    checkingRecovery = true;
+    $('recovery-request-id').disabled = true;
+    $('check-payment-request').disabled = true;
+    $('fence-payment-request').disabled = true;
+    $('close-recovery').disabled = true;
+    try {
+        const { data, error } = await db.rpc('v11_resolve_request', { request_id: requestId, fence });
+        if (error) throw error;
+        if (data.status === 'unresolved') {
+            unresolvedRequest = requestId;
+            $('fence-payment-request').hidden = false;
+            message('recovery-message', 'This request has no confirmed outcome and may still be processing. Check again or prevent the original request from taking effect if it has not already completed.');
+        } else if (data.status === 'committed' || data.status === 'fenced') {
+            resetRecoveryCheck();
+            if (pendingPayment?.request_id === requestId) rememberPayment(null);
+            else clearPaymentMarker(requestId);
+            const actions = { record: 'payment', replace: 'correction', reverse: 'reversal' };
+            message('recovery-message', data.status === 'committed'
+                ? `The original ${actions[data.action] || 'request'} completed. Check the updated balance and History.`
+                : 'The original request cannot take effect. Review the current balance before submitting again.');
+            if (!$('history-page').hidden) await loadHistory();
+            if (!$('summary-page').hidden) await calculateSummary();
+        } else {
+            throw new Error('Unknown recovery outcome');
         }
-    } else {
-        loadHistory();
+    } catch {
+        message('recovery-message', 'Could not confirm the outcome. Keep the original ID and check again.', 'error');
+    } finally {
+        checkingRecovery = false;
+        $('recovery-request-id').disabled = false;
+        $('check-payment-request').disabled = false;
+        $('fence-payment-request').disabled = false;
+        $('close-recovery').disabled = false;
+    }
+}
+
+$('recover-payment').addEventListener('click', openRecovery);
+$('recover-history-payment').addEventListener('click', openRecovery);
+$('recover-payment-form').addEventListener('submit', event => {
+    event.preventDefault();
+    resolvePaymentRequest();
+});
+$('recovery-request-id').addEventListener('input', resetRecoveryCheck);
+$('fence-payment-request').addEventListener('click', () => resolvePaymentRequest(true));
+$('close-recovery').addEventListener('click', () => $('recovery-dialog').close());
+$('recovery-dialog').addEventListener('cancel', event => {
+    if (checkingRecovery) event.preventDefault();
+});
+$('copy-payment-request').addEventListener('click', async () => {
+    const field = $('payment-request-id');
+    try {
+        await navigator.clipboard.writeText(field.value);
+        message('payment-message', 'Request ID copied.');
+    } catch {
+        field.select();
+        message('payment-message', 'Copy the selected request ID.');
     }
 });
 

@@ -288,6 +288,40 @@ try:
           not paused["enabled"] and blocked_status >= 400 and blocked_body["code"] == "55000" and
           edit_status == 204 and new_status == 200 and updated["balance"] == "200" and
           audit_status == 200 and audit["items"] == history["items"])
+    invalid_split, split_error = http(
+        "api", f"/purchases?id=eq.{purchase_rows[0]['id']}",
+        first_token, {"split_percentage": 60}, "PATCH"
+    )
+    check("even a real authenticated admin cannot set an unequal split",
+          invalid_split >= 400 and split_error["code"] == "23514")
+    check("legacy authenticated insert cannot choose an unequal split",
+          http("api", "/purchases", first_token, {
+              "purchase_date": "2025-01-01", "amount": 2, "paid_by": first,
+              "entered_by": first, "split_percentage": 25
+          })[1]["code"] == "23514")
+    resolver = "/rpc/v11_resolve_request"
+    winner, peer, winner_request = (first_token, second_token, request) if results[0][0] == 200 else (
+        second_token, first_token, competing
+    )
+    lookup = {"request_id": winner_request["request_id"], "fence": False}
+    check("actor recovers the committed result through REST even while paused",
+          http("api", resolver, winner, lookup) == [200, {
+              "status": "committed", "payment_id": history["items"][0]["payment_id"], "action": "record"
+          }])
+    check("peer cannot discover another actor's request outcome",
+          http("api", resolver, peer, lookup) == [200, {"status": "unresolved"}])
+    check("anonymous and V2-only identities cannot resolve V1 requests",
+          http("api", resolver, payload=lookup)[0] == 401 and
+          http("api", resolver, v2_token, lookup)[0] == 403)
+    fresh = {**lookup, "request_id": str(uuid.uuid4())}
+    check("REST explicitly fences an uncommitted request while paused",
+          http("api", resolver, winner, fresh) == [200, {"status": "unresolved"}] and
+          http("api", resolver, winner, {**fresh, "fence": True}) == [200, {"status": "fenced"}])
+    check("late REST submission of fenced request is rejected",
+          http("api", "/rpc/v11_write_payment", winner,
+               {**winner_request, "request_id": fresh["request_id"]})[0] == 410)
+    check("direct request fence access is excluded from the REST schema",
+          http("api", "/request_fences", winner, profile="v11_payments")[0] == 406)
     print(f"{checks} GoTrue/PostgREST and ACL assertions passed")
 finally:
     for name in reversed(compact.containers if compact else launched):

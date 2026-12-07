@@ -33,20 +33,22 @@ separate authorization.
   card cannot silently replace newer work. Stale application quotes return
   PostgREST HTTP 409. Transactions using stronger isolation can receive native
   PostgreSQL serialization errors and must be retried as complete transactions.
-- Request IDs are bound to actor and complete request values. Matching retries
-  return the original payment ID and current balance, even while writes are
-  paused. The browser retains an uncertain request in the current tab session.
-  A separate local marker holds only the opaque request ID. If the tab is
-  lost, the app opens unfiltered Payment History before accepting another
-  payment. Clear the reminder only after finding the matching payment or
-  correction. A missing entry can mean the request is still processing.
-  Leave uncertain outcomes unresolved. On a different browser or with storage
-  disabled, check History manually before recreating an uncertain request.
-  History review is a manual safeguard. The browser cannot correlate a lost
-  request with an entry or prove it never committed. If the request never
-  committed and there are no payment entries, the reminder stays unresolved
-  in that browser. Matching retries that keep the original request ID are the
-  database's idempotency guarantee.
+- Request IDs are scoped to the authenticated actor. An exact replay
+  returns the original payment ID even when recording is paused. A recovery
+  lookup reports committed, fenced or unresolved. An unresolved result can
+  mean a request is in flight. If a member explicitly stops the request,
+  the resolver takes the same lock as the writer and returns its committed
+  outcome or records a fence that rejects all later use of that actor's ID.
+  Lookup responses never include amounts or private payload fields.
+- Shared browser storage keeps opaque recovery IDs only. A matching payload
+  can be retried from its original tab. A lost tab can recover with the
+  retained or copied ID. Storage-disabled browsers require the user to keep
+  the code outside the tab. Without the original ID, History alone cannot
+  prove that a request did not commit. A new ID is a different operation.
+- Purchase inserts and updates must keep `split_percentage = 50`, including
+  writes from an administrator or a cached V1 client. The migration validates
+  historical rows in its transaction and aborts on a NULL or unequal value.
+  The migration does not repair or rewrite financial data.
 - The purchase revision advances on every purchase statement, including
   date-only changes, zero-row updates, and receipt edits. This conservative
   behavior can trigger a harmless stale quote. Those edits do not change the
@@ -55,29 +57,54 @@ separate authorization.
 
 ## Cutover and rollback
 
-1. Independently review the branch. Reconcile the exact hosted roles and
-   routine grants, V2 isolation, source totals, and receipt object coverage.
-   Verify that the Data API exposes only the invoker wrappers and exercise
-   receipt flows in an isolated Supabase stack. The local checks do not
-   exercise the hosted configuration. Confirm exact production grants,
-   policy and trigger definitions, and REST/GraphQL schema exposure before
-   release.
-2. In a separately approved cutover, reconcile participant identities,
-   signed whole-cent opening amount and prior settlements. The operator-only
-   activation function snapshots the signed purchase imbalance under the
-   shared lock and refuses a second activation. Record approval and exact
-   reconciliation privately. No activation invocation or actual amount is in
-   this branch.
-3. To roll back payment entry after activation, update the singleton under
-   its existing row lock, setting writes_enabled to false and incrementing
-   revision in the same transaction. Payment clients receive a pause response,
-   while matching retries, balances, and History stay available. Keep the
-   compatible frontend, trigger, ledger, and audit events. Verify that legacy
-   purchase clients and receipt flows continue to work. An old frontend's
-   purchase-only settlement is unsuitable once payments have been recorded.
-4. A separately approved recovery can restore from verified backups if
-   needed. Reconcile any purchases, receipts and events created after the
-   backup point before returning to service.
+1. **Before scheduling.** Confirm independent review of the exact release
+   commit and reconcile hosted roles, grants, policies, event triggers and
+   exposed REST/GraphQL schemas. Check GitHub Pages source, workflow and
+   deployment integrations. The webhook listing has returned HTTP 403 to
+   the available integration. An owner with visibility must finish that
+   check before approving release. The runner stays held.
+2. **Before migration.** Obtain separate owner approval and a fresh
+   database backup within the agreed recovery window. The owner accepted
+   prior database restore and purchase reconciliation evidence and waived
+   a receipt-byte backup for this release. The waiver leaves receipt object
+   disaster recovery outside the verified recovery scope. Privately confirm
+   opening-balance evidence and that all existing purchase splits are
+   exactly 50, including a check for NULLs. Treat inconsistent rows as a
+   stop condition for owner reconciliation.
+3. **Database stage.** Apply the reviewed migration transaction only after
+   approval. It validates the split constraint, installs the shared purchase
+   lock, private ledger, request fences and authorized API wrappers, and
+   leaves the balance inactive. Verify inactive state, API grants and
+   legacy purchase and receipt smoke checks at the authorized stage before
+   deploying the frontend. An invalid historical split aborts the transaction.
+4. **Frontend stage.** Release the compatible frontend separately. Before
+   activation it must preserve purchase and receipt flows, show the continuous
+   outstanding balance as unavailable, and disable new payments. History
+   remains useful with no payment entries. Clear or refresh cached V1 tabs
+   before activation. Legacy clients can continue purchase writes but their
+   purchase-only Summary cannot display the payment-adjusted balance.
+5. **Activation stage.** With a separate owner sign-off, verify the two
+   participant identities, prior settlements and signed whole-cent opening
+   balance privately. The operator-only activation takes the purchase lock
+   before the singleton lock, snapshots the exact purchase difference and
+   refuses a second activation. In one READ COMMITTED transaction, call
+   activation, set `writes_enabled` to false and advance the revision before
+   committing. Both locks remain held, so clients cannot see an enabled
+   intermediate state. Reconcile the displayed result while paused. Open
+   entry under the singleton lock in a separately approved transaction that
+   sets `writes_enabled` to true and advances the revision. Keep the approved
+   amount and participant details out of source control.
+6. **Pause rollback.** Under the singleton lock, set `writes_enabled` to
+   false and advance the revision in the same transaction. Verify new writes
+   fail while committed request replay, explicit fencing, purchase writes,
+   balances, History and the complete audit remain available. Retain the
+   payment-aware frontend, ledger, fence table and trigger. A cached V1
+   frontend can still edit purchases but its balance omits payments.
+7. **Disaster recovery.** If a separate recovery approval is granted, reconcile
+   purchases and all payment events and fences created after the backup
+   point before reopening payments. Clients retaining an ID from after the
+   recovered backup need private reconciliation. Receipt-byte availability is
+   subject to the owner waiver above.
 
 ## Reproduce local checks
 

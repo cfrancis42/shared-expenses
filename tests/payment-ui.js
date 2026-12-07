@@ -17,6 +17,8 @@ const syntheticPayments = [{
 }];
 let balance = { active: true, enabled: true, balance: '800', revision: '1', first_id: 'a', second_id: 'b' };
 const requests = [];
+const recoveryCalls = [];
+const requestOutcomes = new Map();
 const receiptCalls = [];
 let loseResponse = true;
 
@@ -70,7 +72,18 @@ const db = {
             (!args.date_start || row.payment_date >= args.date_start) &&
             (!args.date_end || row.payment_date <= args.date_end)),
             snapshot_event: '2', next_event: null } };
+        if (name === 'v11_resolve_request') {
+            recoveryCalls.push(args);
+            if (args.fence && !requestOutcomes.has(args.request_id)) {
+                requestOutcomes.set(args.request_id, { status: 'fenced' });
+            }
+            return { data: requestOutcomes.get(args.request_id) || { status: 'unresolved' } };
+        }
         requests.push(args);
+        if (requestOutcomes.get(args.request_id)?.status === 'fenced') {
+            return { error: { code: 'PT410', message: 'Payment request was fenced.' } };
+        }
+        requestOutcomes.set(args.request_id, { status: 'committed', action: args.action, payment_id: 'payment' });
         if (loseResponse) {
             loseResponse = false;
             balance = { ...balance, balance: '0', revision: '2' };
@@ -92,9 +105,15 @@ async function runUiChecks() {
     await tick();
     check(!$('app-screen').hidden, 'sign-in and bootstrap');
 
+    const activatedBalance = balance;
+    balance = { active: false, enabled: false };
     navigate('summary-page');
     await tick();
     check($('total-expenses').textContent === '$20.00', 'all-date purchase spending');
+    check($('record-payment').disabled && !$('recover-payment').disabled && !requests.length,
+        'before activation, purchase spending and request recovery remain available');
+    balance = activatedBalance;
+    await calculateSummary();
     $('summary-start').value = '2026-02-01';
     $('calculate-summary').click();
     await tick();
@@ -165,7 +184,8 @@ async function runUiChecks() {
     $('payment-amount').value = '3.00';
     $('save-payment').click();
     await tick();
-    check(localStorage.getItem(paymentStorageKey()) === requests[2].request_id,
+    const requestId = requests[2].request_id;
+    check(localStorage.getItem(paymentStorageKey() + ':' + requestId) === requestId,
         'only an opaque request ID survives in persistent storage');
     sessionStorage.removeItem(paymentStorageKey());
     pendingPayment = restorePendingPayment();
@@ -173,19 +193,19 @@ async function runUiChecks() {
     $('payment-dialog').close();
     balance = { ...balance, balance: '500', revision: '4' };
     await calculateSummary();
-    check($('record-payment').textContent === 'Check Payment History', 'tab loss surfaces recovery action');
-    $('history-start').value = '2030-01-01';
+    check($('record-payment').textContent === 'Recover Payment Request', 'tab loss surfaces recovery action');
     $('record-payment').click();
     await tick();
-    check(!$('history-page').hidden && !$('payment-recovery').hidden &&
-        !$('history-start').value && !$('confirm-payment-review').disabled &&
-        !$('payment-dialog').open && requests.length === 3, 'recovery opens unfiltered History before any resend');
+    check($('recovery-dialog').open && requests.length === 3 && recoveryCalls.at(-1).request_id === requestId &&
+        !recoveryCalls.at(-1).fence, 'recovery checks the authenticated outcome before any resend');
+    check($('recovery-message').textContent.includes('payment completed') &&
+        !localStorage.getItem(paymentStorageKey() + ':' + requestId), 'committed outcome clears only the resolved marker');
+    $('close-recovery').click();
+    navigate('history-page');
+    await tick();
     const audit = $('purchase-list').querySelector('.payment-card details');
     check(audit.textContent.includes('Recorded') && audit.textContent.includes('Synthetic correction'),
         'members can inspect the complete displayed audit');
-    $('confirm-payment-review').click();
-    check($('payment-recovery').hidden && !localStorage.getItem(paymentStorageKey()) &&
-        requests.length === 3, 'History acknowledgement does not submit a payment');
     [...$('purchase-list').querySelectorAll('button')].find(
         button => button.textContent === 'Correct payment').click();
     await tick();

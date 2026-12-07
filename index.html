@@ -182,10 +182,7 @@
             </button>
 
             <p id="history-message" role="status"></p>
-            <div id="payment-recovery" hidden>
-                <p>A previous payment request may have completed. Find the matching payment or correction in History before clearing the reminder. A request may still be processing even if no entry is visible. If you cannot confirm the outcome, leave the request unresolved.</p>
-                <button type="button" id="confirm-payment-review" disabled>I found the matching entry</button>
-            </div>
+            <button type="button" id="recover-history-payment">Recover Payment Request</button>
 
             <div id="purchase-list"></div>
 
@@ -228,6 +225,7 @@
                     <h3>Settlement Amount</h3>
                     <p id="settlement-result" role="status"></p>
                     <button type="button" id="record-payment" disabled>Record Payment</button>
+                    <button type="button" id="recover-payment">Recover Payment Request</button>
                 </div>
 
             </div>
@@ -238,7 +236,10 @@
             <form id="payment-form">
                 <h2 id="payment-title">Record Payment</h2>
                 <p id="payment-direction"></p>
-                <p id="payment-retry-help">If you lost the tab after submitting a payment, check History before recording it again.</p>
+                <p id="payment-retry-help">Keep this request ID if you may need to recover this payment in another tab or browser.</p>
+                <label for="payment-request-id">Request ID</label>
+                <input id="payment-request-id" type="text" readonly>
+                <button type="button" id="copy-payment-request">Copy Request ID</button>
                 <label for="payment-amount">Amount in USD</label>
                 <input id="payment-amount" inputmode="decimal" required>
                 <div id="payment-reason-field" hidden>
@@ -250,6 +251,17 @@
                 <button type="submit" id="save-payment">Save payment</button>
                 <button type="button" id="reverse-payment" hidden>Reverse payment</button>
                 <button type="button" id="close-payment">Close</button>
+            </form>
+        </dialog>
+        <dialog id="recovery-dialog" aria-labelledby="recovery-title">
+            <form id="recover-payment-form">
+                <h2 id="recovery-title">Recover Payment Request</h2>
+                <label for="recovery-request-id">Original request ID</label>
+                <input id="recovery-request-id" type="text" required spellcheck="false" autocomplete="off">
+                <p id="recovery-message" role="status"></p>
+                <button type="submit" id="check-payment-request">Check Status</button>
+                <button type="button" id="fence-payment-request" hidden>Prevent Original Request</button>
+                <button type="button" id="close-recovery">Close</button>
             </form>
         </dialog>
     </main>
