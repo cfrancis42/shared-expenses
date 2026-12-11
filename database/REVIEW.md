@@ -149,3 +149,23 @@ Reference documentation reviewed before development includes Supabase's
 [Data API security](https://supabase.com/docs/guides/api/securing-your-api),
 [database functions](https://supabase.com/docs/guides/database/functions),
 and [row-level security](https://supabase.com/docs/guides/database/postgres/row-level-security).
+
+## V1.1 purchase write correction
+
+The December 7 payment migration added a purchase statement trigger. The
+Supabase API session loads `safeupdate`, which rejects the trigger's
+unqualified update of the singleton state row. The same unqualified update
+also affects new payment recording and recovery fencing.
+
+For an existing V1.1 database, the draft correction is
+[`20261211133725_v11_scope_state_updates.sql`](../supabase/migrations/20261211133725_v11_scope_state_updates.sql).
+It replaces three function definitions in a transaction and qualifies each
+revision update with the state table's singleton primary key. The original
+migration remains the baseline. The correction contains no top-level data
+writes, activation, policy changes or changes to the safety guard.
+
+Run `python3 tests/safeupdate.py /absolute/path/to/safeupdate.so` with a
+PostgreSQL-compatible build of pg-safeupdate. The test starts a new temporary
+cluster with TCP disabled, proves failure and rollback before the correction,
+and verifies purchase, payment, receipt-reference and access behavior after
+it. It uses synthetic database rows and never connects to Supabase.
