@@ -10,6 +10,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
+from combined_support import SCOPE_MIGRATION, safeupdate_library
+
 ROOT = Path(__file__).resolve().parents[1]
 DEBIAN_POOL = "https://deb.debian.org/debian/pool/main/p/postgresql-17/"
 PACKAGES = {
@@ -76,8 +78,12 @@ def verify(directory, packages):
     run([bin_dir / "initdb", "-U", "postgres", "-A", "trust", "--no-sync",
          "--locale=C.UTF-8", "-D", data_dir, "-L", share_dir])
     ctl = [bin_dir / "pg_ctl", "-D", data_dir]
-    options = shlex.join(["-c", "listen_addresses=", "-c", f"unix_socket_directories={socket_dir}",
-                          "-c", "unix_socket_permissions=0700"])
+    server_options = ["-c", "listen_addresses=", "-c", f"unix_socket_directories={socket_dir}",
+                          "-c", "unix_socket_permissions=0700"]
+    guard = safeupdate_library()
+    if guard is not None:
+        server_options += ["-c", f"session_preload_libraries={guard}"]
+    options = shlex.join(server_options)
     checks = 0
 
     def sql(statement):
@@ -115,6 +121,7 @@ def verify(directory, packages):
                 INSERT INTO auth.users VALUES ('{V1_FIRST}'), ('{V1_SECOND}'), ('{V2_ONLY}');""")
         sql((ROOT / "tests/v2_boundary_fixture.sql").read_text())
         sql((ROOT / "database/payments.sql").read_text())
+        sql(SCOPE_MIGRATION.read_text())
         sql((ROOT / "database/v12_settlements.sql").read_text())
         sql(f"""CREATE SCHEMA graphql;
                 CREATE EXTENSION pg_graphql WITH SCHEMA graphql;
@@ -209,6 +216,14 @@ def verify(directory, packages):
         check("V1.2 GraphQL Summary observes the same balance and preserves V1/V2 isolation",
               summary["balance"]["balance"] == "1100"
               and all(graphql(summary_query, actor).get("errors") for actor in (V2_ONLY, None)))
+        if guard is not None:
+            try:
+                as_actor("UPDATE public.purchases SET amount=999", V1_FIRST)
+            except RuntimeError as error:
+                check("GraphQL cluster sessions enforce actual safeupdate",
+                      "UPDATE requires a WHERE clause" in str(error))
+            else:
+                raise AssertionError("GraphQL cluster accepted an unsafe update")
         print(f"{checks} actual pg_graphql assertions passed")
     finally:
         if (data_dir / "postmaster.pid").exists():

@@ -9,6 +9,8 @@ import subprocess
 import time
 import uuid
 
+from combined_support import CONTAINER_LIBRARY, SCOPE_MIGRATION, enable_container_safeupdate
+
 ROOT = Path(__file__).resolve().parents[1]
 parser = ArgumentParser(description=__doc__)
 parser.add_argument("--v2-fixture", type=Path, default=ROOT / "tests/v2_boundary_fixture.sql",
@@ -179,6 +181,16 @@ try:
     eventually(lambda: http("auth", "/health")[0] == 200)
     sql(args.v2_fixture.read_text())
     sql((ROOT / "database/payments.sql").read_text())
+    sql(SCOPE_MIGRATION.read_text())
+    if compact:
+        guarded = compact.enable_authenticator_safeupdate()
+    else:
+        def write_library(data):
+            subprocess.run(docker + ["exec", "-i", database, "sh", "-ec",
+                           f"cat > {CONTAINER_LIBRARY}; chmod 755 {CONTAINER_LIBRARY}"],
+                           input=data, check=True, capture_output=True, timeout=30)
+
+        guarded = enable_container_safeupdate(write_library, sql, "authenticator")
     sql((ROOT / "database/v12_settlements.sql").read_text())
     probes = json.loads(sql((ROOT / "tests/acl_probes.sql").read_text()))
     for probe, passed in probes.items():
@@ -337,6 +349,11 @@ try:
           and http("api", "/rpc/v12_purchase_entry_times", v2_token, entry_args) == [200, []])
     check("entry and settlement tracking remain outside REST schema exposure",
           http("api", "/v12_purchase_entries", first_token, profile="v11_payments")[0] == 406)
+    if guarded:
+        status, failure = http("api", "/purchases", first_token, {"amount": 999}, "PATCH")
+        check("real PostgREST session rejects an unsafe update with upstream safeupdate",
+              status >= 400 and failure["code"] == "21000" and
+              "requires a WHERE clause" in failure["message"])
     print(f"{checks} GoTrue/PostgREST and ACL assertions passed")
 finally:
     for name in reversed(compact.containers if compact else launched):

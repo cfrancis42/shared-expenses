@@ -17,6 +17,8 @@ import zlib
 
 from playwright.sync_api import expect, sync_playwright
 
+from combined_support import CONTAINER_LIBRARY, SCOPE_MIGRATION, enable_container_safeupdate
+
 ROOT = Path(__file__).resolve().parents[1]
 SDK = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.95.3/dist/umd/supabase.js"
 SDK_SHA = "dc5248430f4763debf3b6219d3a195397c64d1e8d612aa2257dcaaea230bb630"
@@ -202,6 +204,14 @@ def launch_db(image_names=("db", "auth", "rest", "storage")):
             "db", "sh", "-ec",
             'test "$(cat /proc/1/comm)" = postgres && pg_isready -q -U postgres && printf ready'
         ) == b"ready")
+
+
+def enable_authenticator_safeupdate():
+    def write_library(data):
+        execute("db", "sh", "-ec",
+                f"cat > {CONTAINER_LIBRARY}; chmod 755 {CONTAINER_LIBRARY}", source=data)
+
+    return enable_container_safeupdate(write_library, sql, "authenticator")
 
 
 def launch_storage(alias, database):
@@ -407,6 +417,8 @@ def main():
             GRANT ALL ON SCHEMA auth TO supabase_storage_admin;
         """)
         sql((ROOT / "database/payments.sql").read_text())
+        sql(SCOPE_MIGRATION.read_text())
+        guarded = enable_authenticator_safeupdate()
         sql((ROOT / "database/v12_settlements.sql").read_text())
         database_host = "127.0.0.1" if COMPACT else "db"
         auth_options = {
@@ -448,6 +460,12 @@ def main():
                 ('{admin}', 'Synthetic Admin', 'admin'), ('{member}', 'Synthetic Member', 'member');
             INSERT INTO public.v2_profiles VALUES ('{v2_only}');
         """)
+        if guarded:
+            status, _, failure = request("rest", "/purchases", method="PATCH", headers={
+                "Authorization": f"Bearer {admin_token}", "Content-Type": "application/json"
+            }, body=b'{"amount":999}')
+            check("receipt app PostgREST session enforces upstream safeupdate",
+                  status >= 400 and json.loads(failure)["code"] == "21000")
         original, replacement = png(10), png(200)
         old_key, new_key = run_browser(sdk, original, replacement)
         check("replacement removes the previous Storage object",
