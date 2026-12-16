@@ -115,6 +115,7 @@ def verify(directory, packages):
                 INSERT INTO auth.users VALUES ('{V1_FIRST}'), ('{V1_SECOND}'), ('{V2_ONLY}');""")
         sql((ROOT / "tests/v2_boundary_fixture.sql").read_text())
         sql((ROOT / "database/payments.sql").read_text())
+        sql((ROOT / "database/v12_settlements.sql").read_text())
         sql(f"""CREATE SCHEMA graphql;
                 CREATE EXTENSION pg_graphql WITH SCHEMA graphql;
                 COMMENT ON SCHEMA public IS '@graphql({{"introspection": true}})';
@@ -169,7 +170,8 @@ def verify(directory, packages):
               and not ({"readbalance", "history", "writepayment", "purchasewrite",
                         "resolverequest", "activate"} & names)
               and not any(part in field for field in names for part in (
-                  "eventscollection", "statecollection", "requestfencescollection"
+                  "eventscollection", "statecollection", "requestfencescollection",
+                  "v12settlementscollection", "v12purchaseentriescollection", "v12trackingcollection"
               )))
         ledger_read = "{ eventsCollection { edges { node { payment_id } } } }"
         ledger_insert = """
@@ -201,6 +203,12 @@ def verify(directory, packages):
         check("public V1 balance query is authorized for V1 and denied for V2-only and anonymous",
               json.loads(member_balance["data"]["v11_balance"])["balance"] == "1100" and
               all(graphql(balance_query, actor).get("errors") for actor in (V2_ONLY, None)))
+        summary_query = "{ v12_summary }"
+        member_summary = graphql(summary_query, V1_FIRST)
+        summary = json.loads(member_summary["data"]["v12_summary"])
+        check("V1.2 GraphQL Summary observes the same balance and preserves V1/V2 isolation",
+              summary["balance"]["balance"] == "1100"
+              and all(graphql(summary_query, actor).get("errors") for actor in (V2_ONLY, None)))
         print(f"{checks} actual pg_graphql assertions passed")
     finally:
         if (data_dir / "postmaster.pid").exists():

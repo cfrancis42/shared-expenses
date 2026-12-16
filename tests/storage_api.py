@@ -407,6 +407,7 @@ def main():
             GRANT ALL ON SCHEMA auth TO supabase_storage_admin;
         """)
         sql((ROOT / "database/payments.sql").read_text())
+        sql((ROOT / "database/v12_settlements.sql").read_text())
         database_host = "127.0.0.1" if COMPACT else "db"
         auth_options = {
             "GOTRUE_DB_DRIVER": "postgres",
@@ -509,6 +510,10 @@ def main():
         status, _, recovered = request("recovered", signed_path.path + "?" + signed_path.query)
         check("restored signed receipt bytes match source SHA-256",
               status == 200 and hashlib.sha256(recovered).digest() == hashlib.sha256(replacement).digest())
+        check("restored receipt purchase retains its V1.2 entry timestamp",
+              sql("SELECT count(*) FROM v11_payments.v12_purchase_entries e "
+                  "JOIN public.purchases p ON p.id=e.purchase_id WHERE e.entered_at IS NOT NULL",
+                  "recovered") == "1")
         print(f"{assertions} Storage, browser, and backup/restore assertions passed")
     finally:
         for name in reversed(containers):

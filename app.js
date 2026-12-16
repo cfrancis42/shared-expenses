@@ -35,6 +35,19 @@ function formatDate(date) {
         });
 }
 
+const householdTime = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric', month: 'short', day: 'numeric',
+    hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short'
+});
+
+function timestamp(value, unknown) {
+    if (!value) return document.createTextNode(unknown);
+    const time = element('time', householdTime.format(new Date(value)));
+    time.dateTime = value;
+    return time;
+}
+
 function message(id, text = '', type = '') {
     $(id).textContent = text;
     $(id).className = type;
@@ -464,6 +477,7 @@ async function loadHistory() {
     const ascending = $('sort-order').value === 'asc';
     message('history-message', 'Loading history...');
     $('purchase-list').replaceChildren();
+    $('history-individual-totals').replaceChildren();
 
     try {
         const [purchases, paymentResult] = await Promise.all([
@@ -472,8 +486,13 @@ async function loadHistory() {
         ]);
         if (request !== historyRequest) return;
 
+        const entryTimes = await getPurchaseEntryTimes(purchases).catch(() => null);
+        if (request !== historyRequest) return;
         const rows = [
-            ...purchases.map(data => ({ date: data.purchase_date, data, render: renderPurchase })),
+            ...purchases.map(data => ({
+                date: data.purchase_date, data,
+                render: purchase => renderPurchase(purchase, entryTimes?.get(purchase.id), !!entryTimes)
+            })),
             ...paymentResult.data.map(data => ({
                 date: data.payment_date, data, render: renderPayment
             }))
@@ -483,10 +502,30 @@ async function loadHistory() {
             sum + Math.round(Number(purchase.amount) * 100), 0);
         message('history-message', `${purchases.length} purchases | Total: ${money(total / 100)}`
             + (paymentResult.failed ? ' | Payments unavailable.' : ''));
+        const byPayer = new Map();
+        for (const purchase of purchases) {
+            byPayer.set(purchase.paid_by, (byPayer.get(purchase.paid_by) || 0n)
+                + BigInt(Math.round(Number(purchase.amount) * 100)));
+        }
+        renderPaidTotals('history-individual-totals', profiles.map(profile => [
+            profile.id, byPayer.get(profile.id) || 0n
+        ]));
         rows.forEach(row => row.render(row.data));
     } catch (error) {
         if (request === historyRequest) message('history-message', error.message, 'error');
     }
+}
+
+async function getPurchaseEntryTimes(purchases) {
+    const times = new Map();
+    for (let start = 0; start < purchases.length; start += 500) {
+        const { data, error } = await db.rpc('v12_purchase_entry_times', {
+            purchase_ids: purchases.slice(start, start + 500).map(purchase => purchase.id)
+        });
+        if (error) throw error;
+        for (const entry of data) times.set(entry.purchase_id, entry.entered_at);
+    }
+    return times;
 }
 
 async function getPayments(start, end) {
@@ -522,7 +561,7 @@ function renderPayment(payment) {
         const amount = event.action === 'reverse' ? '' : ` · ${formatCents(event.cents)}`;
         const reason = event.reason ? ` · ${event.reason}` : '';
         events.append(element('li', `${actions[event.action]}${amount} · ${personName(event.actor)}`
-            + ` · ${new Date(event.recorded_at).toLocaleString()}${reason}`));
+            + ` · ${householdTime.format(new Date(event.recorded_at))}${reason}`));
     }
     audit.append(element('summary', 'Payment audit history'), events);
     card.append(audit);
@@ -535,7 +574,7 @@ function renderPayment(payment) {
     $('purchase-list').append(card);
 }
 
-function renderPurchase(purchase) {
+function renderPurchase(purchase, enteredAt, entryTimesAvailable) {
     const card = element('article', undefined, 'purchase-card');
 
     const header = element('div', undefined, 'purchase-header');
@@ -571,6 +610,9 @@ function renderPurchase(purchase) {
         `Entered by: ${personName(purchase.entered_by)}`,
         'purchase-details'
     );
+
+    const entry = element('div', 'Entered: ', 'purchase-details');
+    entry.append(timestamp(enteredAt, entryTimesAvailable ? 'Not recorded' : 'Unavailable'));
 
     const actions = element(
         'div', undefined, 'purchase-actions'
@@ -647,7 +689,7 @@ function renderPurchase(purchase) {
         actions.appendChild(remove);
     }
 
-    card.append(header, details, payer, entered, actions);
+    card.append(header, details, payer, entered, entry, actions);
 
     $('purchase-list').appendChild(card);
 }
@@ -714,88 +756,52 @@ async function deletePurchase(purchase) {
    ========================================== */
 
 let summaryRequest = 0;
-let balanceRequestId = 0;
 
-async function calculateSummary() {
-    const request = ++summaryRequest;
-    const balanceId = ++balanceRequestId;
-    $('record-payment').disabled = true;
-    $('summary-results').hidden = false;
-    const spendingResults = document.querySelectorAll('[data-spending-result]');
-    spendingResults.forEach(node => { node.hidden = true; });
-    $('settlement-result').textContent = 'Loading outstanding balance…';
-    const balanceRequest = fetchBalance().catch(() => null).then(balance => {
-        if (balanceId === balanceRequestId) renderBalance(balance);
-    });
-    message('summary-message', 'Calculating purchase spending…');
-
-    try {
-        const start = $('summary-start').value;
-        const end = $('summary-end').value;
-        const purchases = await getPurchases(start, end);
-        if (request !== summaryRequest) return;
-
-        const totals = new Map(
-            profiles.map(profile => [profile.id, 0])
-        );
-
-        let total = 0;
-
-        purchases.forEach(purchase => {
-            const cents = Math.round(
-                Number(purchase.amount) * 100
-            );
-
-            total += cents;
-
-            totals.set(
-                purchase.paid_by,
-                (totals.get(purchase.paid_by) || 0) + cents
-            );
-        });
-
-        $('total-expenses').textContent = money(total / 100);
-
-        $('individual-totals').replaceChildren();
-
-        profiles.forEach(profile => {
-            const row = element(
-                'div', undefined, 'person-total'
-            );
-
-            row.append(
-                element('span', `${profile.full_name} paid`),
-                element(
-                    'strong',
-                    money(totals.get(profile.id) / 100)
-                )
-            );
-
-            $('individual-totals').appendChild(row);
-        });
-
-        const share = total / 2;
-
-        $('individual-share').textContent =
-            money(share / 100);
-
-        const range = start || end
-            ? `${start ? formatDate(start) : 'Earliest'} – ${end ? formatDate(end) : 'Latest'}`
-            : 'All dates';
-        message('summary-message', `Purchase spending · ${purchases.length} purchases · ${range}`);
-
-        spendingResults.forEach(node => { node.hidden = false; });
-    } catch (error) {
-        if (request === summaryRequest) message('summary-message', error.message, 'error');
-    } finally {
-        await balanceRequest;
+function renderPaidTotals(target, totals) {
+    $(target).replaceChildren();
+    for (const [id, cents] of totals) {
+        const row = element('div', undefined, 'person-total');
+        row.append(element('span', `${personName(id)} paid`),
+            element('strong', formatCents(cents)));
+        $(target).append(row);
     }
 }
 
-$('calculate-summary').addEventListener(
-    'click',
-    calculateSummary
-);
+async function calculateSummary() {
+    const request = ++summaryRequest;
+    $('record-payment').disabled = true;
+    $('settlement-result').textContent = 'Loading outstanding balance…';
+    $('last-settled').textContent = 'Loading…';
+    $('total-expenses').textContent = 'Loading…';
+    $('individual-totals').replaceChildren();
+    message('summary-message');
+
+    try {
+        const { data, error } = await db.rpc('v12_summary');
+        if (error) throw error;
+        if (request !== summaryRequest) return;
+
+        renderBalance(data.balance);
+        $('last-settled').replaceChildren(timestamp(data.last_settled_at, 'No confirmed settlement'));
+        const spending = data.period_spending;
+        $('total-expenses').textContent = spending ? formatCents(spending.total_cents) : 'Unavailable';
+        if (spending) {
+            renderPaidTotals('individual-totals', [
+                [data.balance.first_id, spending.first_cents],
+                [data.balance.second_id, spending.second_cents]
+            ]);
+        } else {
+            message('summary-message', 'Current-period spending requires a settlement with verified purchase coverage.');
+        }
+    } catch {
+        const balance = await fetchBalance().catch(() => null);
+        if (request !== summaryRequest) return;
+        renderBalance(balance);
+        $('last-settled').textContent = 'Unavailable';
+        $('total-expenses').textContent = 'Unavailable';
+        message('summary-message', 'Settlement and spending details are unavailable.', 'error');
+    }
+}
 
 /* ==========================================
    RESTORE EXISTING LOGIN SESSION
@@ -869,21 +875,23 @@ function clearPaymentMarker(requestId) {
 function rememberPayment(request) {
     const previous = pendingPayment;
     pendingPayment = request;
+    let persisted = true;
     try {
         if (request) sessionStorage.setItem(paymentStorageKey(), JSON.stringify(request));
         else sessionStorage.removeItem(paymentStorageKey());
     } catch {
-        // In-memory retry remains available if session storage is blocked.
+        persisted = false;
     }
     if (request) {
         try {
             localStorage.setItem(paymentStorageKey() + ':' + request.request_id, request.request_id);
         } catch {
-            // The request ID is also visible for manual recovery.
+            persisted = false;
         }
     } else if (previous) {
         clearPaymentMarker(previous.request_id);
     }
+    return persisted;
 }
 
 function formatCents(value) {
@@ -925,6 +933,21 @@ function setPaymentControls(disabled) {
     $('save-payment').textContent = pendingPayment ? 'Retry payment request' : 'Save payment';
 }
 
+function canStorePaymentRequest(requestId) {
+    const key = `v12-payment-storage-probe:${requestId}`;
+    try {
+        for (const store of [sessionStorage, localStorage]) {
+            store.setItem(key, requestId);
+            const readable = store.getItem(key) === requestId;
+            store.removeItem(key);
+            if (!readable) return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 async function openPayment(payment = null) {
     if (openingPayment || $('payment-dialog').open || $('recovery-dialog').open) return;
     if (!pendingPayment && unidentifiedPaymentRequest()) {
@@ -934,6 +957,7 @@ async function openPayment(payment = null) {
     if (pendingPayment) {
         $('payment-title').textContent = 'Retry Payment Request';
         $('payment-request-id').value = pendingPayment.request_id;
+        $('payment-request-details').open = true;
         $('payment-direction').textContent = `${personName(pendingPayment.payer)} · ${formatCents(pendingPayment.cents)}`;
         $('payment-amount').value = formatCents(pendingPayment.cents).replace(/[$,]/g, '');
         $('payment-reason-field').hidden = true;
@@ -959,6 +983,7 @@ async function openPayment(payment = null) {
         }
         paymentDraft = { payment, payer, available, revision: state.revision, requestId: crypto.randomUUID() };
         $('payment-request-id').value = paymentDraft.requestId;
+        $('payment-request-details').open = !canStorePaymentRequest(paymentDraft.requestId);
         $('payment-title').textContent = correction ? 'Correct Payment' : 'Record Payment';
         $('payment-direction').textContent = `${personName(payer)} → ${personName(recipient)}`;
         $('payment-amount').value = formatCents(payment?.cents || available).replace(/[$,]/g, '');
@@ -998,17 +1023,24 @@ async function submitPayment(reverse = false) {
             message('payment-message', 'Enter a correction reason.', 'error');
             return;
         }
-        rememberPayment({
+        const persisted = rememberPayment({
             request_id: requestId, expected_revision: revision,
             action: reverse ? 'reverse' : payment ? 'replace' : 'record',
             payment_id: payment?.payment_id || null, payer, cents: cents.toString(), reason,
             expected_event: payment?.event_version || null
         });
+        if (!persisted && !$('payment-request-details').open) {
+            $('payment-request-details').open = true;
+            setPaymentControls(false);
+            message('payment-message', 'Keep this request ID, then select Save payment again.');
+            $('save-payment').textContent = 'Save payment';
+            return;
+        }
     }
     savingPayment = true;
     setPaymentControls(true);
     try {
-        const { data, error } = await db.rpc('v11_write_payment', pendingPayment);
+        const { error } = await db.rpc('v11_write_payment', pendingPayment);
         if (error) {
             const definiteOutcome = ['PT409', 'PT410'].includes(error.code) ||
                 (!retrying && ['22023', '42501', '55000', '40001'].includes(error.code));
@@ -1035,11 +1067,9 @@ async function submitPayment(reverse = false) {
         rememberPayment(null);
         $('payment-dialog').close();
         if (!$('history-page').hidden) await loadHistory();
-        if (!$('summary-page').hidden) {
-            ++balanceRequestId;
-            renderBalance(data);
-        }
+        if (!$('summary-page').hidden) await calculateSummary();
     } catch {
+        $('payment-request-details').open = true;
         message('payment-message',
             'Could not confirm the outcome. Retry this same request or keep its ID for recovery.', 'error');
     } finally {
