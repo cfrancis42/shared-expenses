@@ -548,13 +548,19 @@ async function getPayments(start, end) {
 function renderPayment(payment) {
     const card = element('article', undefined, 'purchase-card payment-card');
     const heading = payment.action === 'reverse' ? 'Payment reversed' : 'Payment';
-    card.append(
-        element('strong', `${heading} · ${formatCents(payment.action === 'reverse'
-            ? payment.original_cents : payment.cents)}`),
-        element('div', `${personName(payment.payer)} → ${personName(payment.recipient)}`),
-        element('div', `${formatDate(payment.payment_date)} (UTC)`)
+    const header = element('div', undefined, 'purchase-header');
+    header.append(
+        element('span', heading, 'purchase-description'),
+        element('span', formatCents(payment.action === 'reverse'
+            ? payment.original_cents : payment.cents), 'purchase-amount')
     );
-    const audit = element('details');
+    card.append(
+        header,
+        element('div', `${formatDate(payment.payment_date)} (UTC)`, 'purchase-details'),
+        element('div', `${personName(payment.payer)} → ${personName(payment.recipient)}`,
+            'purchase-details')
+    );
+    const audit = element('details', undefined, 'payment-audit');
     const events = element('ol');
     const actions = { record: 'Recorded', replace: 'Corrected', reverse: 'Reversed' };
     for (const event of payment.events) {
