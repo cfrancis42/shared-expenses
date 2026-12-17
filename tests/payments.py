@@ -7,6 +7,8 @@ import subprocess
 import time
 import uuid
 
+from combined_support import CONTAINER_LIBRARY, SCOPE_MIGRATION, enable_container_safeupdate
+
 root = Path(__file__).resolve().parents[1]
 container = f"v11-payments-{uuid.uuid4().hex[:12]}"
 first = "00000000-0000-0000-0000-000000000001"
@@ -158,15 +160,25 @@ try:
     else:
         raise AssertionError("PostgreSQL startup timed out")
 
+    def write_library(data):
+        subprocess.run(docker + ["exec", "-i", container, "sh", "-ec",
+                       f"cat > {CONTAINER_LIBRARY}; chmod 755 {CONTAINER_LIBRARY}"],
+                       input=data, check=True, capture_output=True, timeout=30)
+
+    guarded = enable_container_safeupdate(write_library, sql, "postgres")
     sql((root / "tests/synthetic-baseline.sql").read_text())
     migration = (root / "database/payments.sql").read_text()
-    sql("UPDATE public.purchases SET split_percentage=60")
+    sql("UPDATE public.purchases SET split_percentage=60 WHERE split_percentage=50")
     denied("migration aborts on an unexpected historical split", migration, "23514")
     check("migration failure leaves purchase data and migration state untouched",
           sql("SELECT split_percentage::text FROM public.purchases") == "60" and
           sql("SELECT to_regnamespace('v11_payments') IS NULL") == "t")
-    sql("UPDATE public.purchases SET split_percentage=50")
+    sql("UPDATE public.purchases SET split_percentage=50 WHERE split_percentage=60")
     sql(migration)
+    sql(SCOPE_MIGRATION.read_text())
+    if guarded:
+        denied("upstream safeupdate is active for the PostgreSQL payment regression",
+               as_user(first, "UPDATE public.purchases SET amount=1"), "21000")
     denied("admin cannot update a purchase to an unequal split", as_user(first,
            f"UPDATE public.purchases SET split_percentage=75 WHERE id='{purchase}'"), "23514")
     denied("authenticated legacy insert cannot specify an unequal split", as_user(second,
@@ -181,21 +193,21 @@ try:
     denied("V2-only balance", as_user(v2_only, "SELECT public.v11_balance()"), "42501")
     denied("V2-only History", as_user(v2_only, "SELECT public.v11_payment_history(NULL,NULL,NULL,NULL,100)"), "42501")
     denied("V2-only mutation", as_user(v2_only, request(state()["revision"], second, 1)), "42501")
-    denied("private table mutation", as_user(first, "DELETE FROM v11_payments.events"), "42501")
+    denied("private table mutation", as_user(first, "DELETE FROM v11_payments.events WHERE sequence > 0"), "42501")
     denied("private activation", as_user(first, f"SELECT v11_payments.activate('{first}','{second}',0)"), "42501")
 
     activate = f"SELECT v11_payments.activate('{first}','{second}',1200);"
     edit_purchase = lambda amount: f"UPDATE public.purchases SET amount={amount} WHERE id='{purchase}';"
     sql(edit_purchase("99.00"))
     staged_activation = ("BEGIN;" + activate + "UPDATE v11_payments.state "
-                         "SET writes_enabled=false,revision=revision+1; COMMIT;")
+                         "SET writes_enabled=false,revision=revision+1 WHERE singleton; COMMIT;")
     barrier("BEGIN;" + as_user(first, edit_purchase("100.00")), staged_activation)
     check("staged activation publishes a reconciled balance while recording stays paused",
           state()["active"] and not state()["enabled"] and state()["balance"] == "1200")
     check("activation drains earlier purchase DML and captures its committed amount",
           sql("SELECT purchase_baseline FROM v11_payments.state") == "10000.00")
     # Fresh fixture state is restored solely to exercise the opposite cutover order.
-    sql("UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false")
+    sql("UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false WHERE singleton")
     sql("""
         CREATE FUNCTION public.synthetic_snapshot_pair() RETURNS jsonb
         LANGUAGE plpgsql STABLE AS $$
@@ -210,7 +222,7 @@ try:
         as_user(first, "SELECT public.synthetic_snapshot_pair()"), activate + "COMMIT;"))
     check("one READ COMMITTED statement sees inactive state on both sides of activation",
           inactive_pair[0] == inactive_pair[1] and not inactive_pair[0]["active"])
-    sql("UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false")
+    sql("UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false WHERE singleton")
     balance_after_wait = barrier("BEGIN;" + activate, as_user(first,
         edit_purchase("100.02") + "SELECT public.v11_balance()->>'balance'"))
     check("purchase DML waiting on activation contributes exactly once after cutover",
@@ -284,7 +296,7 @@ try:
         and item["events"][1]["reason"] == "Own correction"
         for item in history))
     check("History date filtering", history_page(date="'1900-01-01'")["items"] == [])
-    sql("UPDATE v11_payments.state SET writes_enabled=false, revision=revision+1")
+    sql("UPDATE v11_payments.state SET writes_enabled=false, revision=revision+1 WHERE singleton")
     denied("rollback pauses new writes", as_user(first, request(state()["revision"], second, 1)), "55000")
     check("rollback retains balance and History", state()["balance"] == "400" and
           history_page()["items"] == history)
@@ -298,7 +310,7 @@ try:
     check("rollback retains all append-only events",
           sql("SELECT count(*) FROM v11_payments.events") == "5")
 
-    sql("UPDATE v11_payments.state SET writes_enabled=true, revision=revision+1")
+    sql("UPDATE v11_payments.state SET writes_enabled=true, revision=revision+1 WHERE singleton")
     sql(as_user(second, f"INSERT INTO public.purchases(purchase_date,amount,paid_by,entered_by) "
                         f"VALUES ('2024-01-02',10.02,'{second}','{second}')"))
     check("later purchase changes the debt direction", state()["balance"] == "-100")
@@ -378,13 +390,143 @@ try:
     check("recovery identifies original correction and reversal independently",
           resolve(first, correction) == {"status": "committed", "payment_id": target, "action": "replace"}
           and resolve(first, reversal) == {"status": "committed", "payment_id": target, "action": "reverse"})
-    sql("UPDATE v11_payments.state SET writes_enabled=false, revision=revision+1")
+    sql("UPDATE v11_payments.state SET writes_enabled=false, revision=revision+1 WHERE singleton")
     check("paused matching replay and lookup preserve outcome without changing ledger",
           json.loads(sql(pending))["payment_id"] == target and resolve(first, committed) == response
           and state()["balance"] == original_balance)
     check("explicit recovery fence still works when writes are paused",
           resolve(first, uuid.uuid4(), True) == {"status": "fenced"})
     denied("fenced request stays rejected while paused", waiting_request, "PT410")
+
+    # Reset only disposable fixtures to rehearse installing V1.2 over an
+    # active V1.1 with an existing full payment and mutable purchases.
+    sql(f"""
+        TRUNCATE public.purchases;
+        TRUNCATE v11_payments.events, v11_payments.request_fences RESTART IDENTITY;
+        UPDATE v11_payments.state SET activated_at=NULL,writes_enabled=false WHERE singleton;
+        INSERT INTO public.purchases(id,purchase_date,amount,paid_by,entered_by)
+            VALUES ('{purchase}','2026-01-08',10,'{first}','{first}');
+        SELECT v11_payments.activate('{first}','{second}',300);
+    """)
+    legacy = write(first, second, 300)["payment_id"]
+    legacy_sequence = event_version(legacy)
+    before_migration = state()
+    sql((root / "database/v12_settlements.sql").read_text())
+
+    def summary():
+        return json.loads(sql(as_user(first, "SELECT public.v12_summary()")))
+
+    def insert_entry(key, amount, payer=first, date="2026-01-08"):
+        return (f"INSERT INTO public.purchases(id,purchase_date,amount,paid_by,entered_by) "
+                f"VALUES ('{key}','{date}',{amount},'{payer}','{payer}')")
+
+    def stamped_rows():
+        return sql("SELECT count(*) FROM v11_payments.v12_settlements")
+
+    ids = [str(uuid.uuid4()) for _ in range(8)]
+    check("V1.2 migration preserves V1.1 RPC and leaves unverified history unknown",
+          summary() == {"balance": before_migration, "last_settled_at": None, "period_spending": None}
+          and state() == before_migration)
+    denied("anonymous cannot read V1.2 Summary", "SET ROLE anon; SELECT public.v12_summary()", "42501")
+    denied("V2-only account cannot read V1.2 Summary", as_user(v2_only, "SELECT public.v12_summary()"), "42501")
+    denied("client cannot write purchase entry metadata", as_user(first,
+           "DELETE FROM v11_payments.v12_purchase_entries WHERE purchase_id IS NOT NULL"), "42501")
+    denied("bootstrap is operator-only", as_user(first,
+           f"SELECT v11_payments.v12_confirm_historical_settlement({legacy_sequence},true)"), "42501")
+
+    opposite = [(ids[0], first), (ids[1], second)]
+    for key, payer in opposite:
+        sql(as_user(payer, insert_entry(key, "2.00", payer)))
+    check("a zero caused by purchases leaves settlement and spending unknown",
+          state()["balance"] == "0" and stamped_rows() == "0")
+    for key, _ in opposite:
+        sql(as_user(first, f"DELETE FROM public.purchases WHERE id='{key}'"))
+
+    boot = "SELECT v11_payments.v12_confirm_historical_settlement"
+    unknown = json.loads(sql(f"BEGIN; {boot}({legacy_sequence},false);" +
+                  as_user(first, "SELECT public.v12_summary()") + "ROLLBACK;"))
+    check("a verified legacy settlement can show a date without spending coverage",
+          unknown["last_settled_at"] is not None and unknown["period_spending"] is None)
+    sql(f"{boot}({legacy_sequence},true)")
+    check("certified legacy bootstrap spans tracked entries with no opening-balance rewrite",
+          summary()["period_spending"]["total_cents"] == "0" and state()["balance"] == "0")
+
+    sql(as_user(first, insert_entry(ids[2], "3.01")))
+    partial = write(second, second, 50)
+    check("odd-cent partial payment does not reset the active period",
+          partial["balance"] == "101" and stamped_rows() == "1"
+          and summary()["period_spending"]["total_cents"] == "301")
+
+    stale_full = as_user(second, request(state()["revision"], second, 101))
+    try:
+        barrier("BEGIN;" + as_user(first, insert_entry(ids[3], "2.00")), stale_full)
+    except subprocess.CalledProcessError as error:
+        check("purchase first invalidates a concurrent settlement quote",
+              " PT409:" in error.stderr and stamped_rows() == "1")
+    else:
+        raise AssertionError("Stale quote unexpectedly committed")
+
+    # Refuse the marker to prove payment and tracking commit atomically.
+    sql("ALTER TABLE v11_payments.v12_settlements ADD CHECK (event_sequence < 0) NOT VALID")
+    denied("marker failure aborts the full payment",
+           as_user(second, request(state()["revision"], second, 201)), "23514")
+    check("failed marker leaves debt and marker count intact",
+          state()["balance"] == "201" and stamped_rows() == "1")
+    constraint = sql("SELECT conname FROM pg_constraint "
+                     "WHERE conrelid='v11_payments.v12_settlements'::regclass AND NOT convalidated")
+    sql(f"ALTER TABLE v11_payments.v12_settlements DROP CONSTRAINT {constraint}")
+
+    full_request = request(state()["revision"], second, 201)
+    barrier("BEGIN;" + as_user(second, full_request),
+            as_user(first, insert_entry(ids[4], "5.00", date="2025-01-01")))
+    current = summary()
+    check("payment first captures zero atomically then includes a backdated purchase entered later",
+          current["balance"]["balance"] == "250" and stamped_rows() == "2"
+          and current["period_spending"] == {"total_cents": "500", "first_cents": "500", "second_cents": "0"})
+    committed = json.loads(sql(as_user(second, full_request)))["payment_id"]
+    check("full settlement retry does not create a marker or move the boundary", summary() == current)
+
+    sql(f"""UPDATE v11_payments.v12_purchase_entries SET entered_at='{current["last_settled_at"]}'
+          WHERE purchase_id IN ('{ids[2]}','{ids[4]}')""")
+    check("equal wall-clock timestamps on either side do not change period membership",
+          summary()["period_spending"]["total_cents"] == "500")
+    sql(as_user(first, f"UPDATE public.purchases SET amount=5.01 WHERE id='{ids[2]}'"))
+    check("an older edit changes debt but not current spending",
+          state()["balance"] == "350" and summary()["period_spending"]["total_cents"] == "500")
+    sql(as_user(first, f"UPDATE public.purchases SET id='{ids[5]}',amount=7.00,paid_by='{second}' WHERE id='{ids[4]}'"))
+    result = json.loads(sql(as_user(first,
+        f"SELECT jsonb_agg(t) FROM public.v12_purchase_entry_times(ARRAY['{purchase}','{ids[5]}']::uuid[]) t")))
+    check("payer edit and UUID change preserve entry and correct current spending",
+          len(result) == 1 and result[0]["purchase_id"] == ids[5]
+          and result[0]["entered_at"] == current["last_settled_at"]
+          and summary()["period_spending"]["second_cents"] == "700")
+    check("the entry RPC respects purchase visibility",
+          sql(as_user(v2_only, f"SELECT count(*) FROM public.v12_purchase_entry_times(ARRAY['{ids[5]}']::uuid[])")) == "0")
+    sql(as_user(first, f"DELETE FROM public.purchases WHERE id='{ids[5]}'"))
+    check("legacy delete removes the current-period entry", summary()["period_spending"]["total_cents"] == "0")
+    sql(as_user(first, f"INSERT INTO public.purchases(id,purchase_date,amount,paid_by,entered_by) VALUES "
+              f"('{ids[5]}','2026-01-08',1,'{first}','{first}'),"
+              f"('{ids[6]}','2026-01-08',2,'{first}','{first}')"))
+    check("reinsert and multi-row inserts receive ordered entry metadata",
+          summary()["period_spending"]["total_cents"] == "300" and
+          sql(f"SELECT count(DISTINCT entry_revision) FROM v11_payments.v12_purchase_entries "
+              f"WHERE purchase_id IN ('{ids[5]}','{ids[6]}')") == "1")
+
+    write(first, second, 200, action="replace", payment=committed,
+          reason="Synthetic correction", version=event_version(committed))
+    check("correction invalidates the newer settlement with fallback to the certified marker",
+          summary()["period_spending"]["total_cents"] == "1001"
+          and summary()["last_settled_at"] != current["last_settled_at"])
+    successor = write(first, second, abs(int(state()["balance"])))["payment_id"]
+    successor_time = summary()["last_settled_at"]
+    write(first, second, 0, action="reverse", payment=committed,
+          reason="Synthetic old reversal", version=event_version(committed))
+    check("reversing an older invalidated settlement does not replace a valid newer marker",
+          summary()["last_settled_at"] == successor_time)
+    write(first, second, 0, action="reverse", payment=successor,
+          reason="Synthetic latest reversal", version=event_version(successor))
+    check("reversing the latest marker falls back and preserves all recorded marker evidence",
+          summary()["period_spending"]["total_cents"] == "1001" and stamped_rows() == "3")
 
     print(f"{checks} PostgreSQL assertions passed")
 finally:

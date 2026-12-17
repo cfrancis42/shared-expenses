@@ -396,3 +396,22 @@ button:focus-visible {
 #recovery-dialog::backdrop {
     background: rgb(0 0 0 / 45%);
 }
+
+.secondary-action {
+    background: transparent;
+    color: var(--primary);
+    text-decoration: underline;
+    padding-inline: 0.4rem;
+}
+
+.secondary-action:hover {
+    background: var(--background);
+}
+
+#payment-request-details {
+    margin-block: 0.75rem;
+}
+
+#payment-request-details summary {
+    cursor: pointer;
+}

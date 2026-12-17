@@ -16,6 +16,8 @@ const syntheticPayments = [{
     ]
 }];
 let balance = { active: true, enabled: true, balance: '800', revision: '1', first_id: 'a', second_id: 'b' };
+let settlementTime = '2026-01-02T02:30:10.123456Z';
+let spending = { total_cents: '2000', first_cents: '2000', second_cents: '0' };
 const requests = [];
 const recoveryCalls = [];
 const requestOutcomes = new Map();
@@ -68,6 +70,12 @@ const db = {
     },
     async rpc(name, args) {
         if (name === 'v11_balance') return { data: balance };
+        if (name === 'v12_summary') return { data: {
+            balance, last_settled_at: balance.active ? settlementTime : null,
+            period_spending: balance.active ? spending : null
+        } };
+        if (name === 'v12_purchase_entry_times') return { data: args.purchase_ids.includes('purchase')
+            ? [{ purchase_id: 'purchase', entered_at: '2026-01-02T02:30:12Z' }] : [] };
         if (name === 'v11_payment_history') return { data: { items: syntheticPayments.filter(row =>
             (!args.date_start || row.payment_date >= args.date_start) &&
             (!args.date_end || row.payment_date <= args.date_end)),
@@ -109,25 +117,30 @@ async function runUiChecks() {
     balance = { active: false, enabled: false };
     navigate('summary-page');
     await tick();
-    check($('total-expenses').textContent === '$20.00', 'all-date purchase spending');
+    check($('total-expenses').textContent === 'Unavailable' &&
+        $('last-settled').textContent === 'No confirmed settlement', 'inactive coverage is not invented');
     check($('record-payment').disabled && !$('recover-payment').disabled && !requests.length,
-        'before activation, purchase spending and request recovery remain available');
+        'request recovery remains available before activation');
     balance = activatedBalance;
     await calculateSummary();
-    $('summary-start').value = '2026-02-01';
-    $('calculate-summary').click();
-    await tick();
-    check($('total-expenses').textContent === '$0.00' &&
-        $('settlement-result').textContent.includes('$8.00'), 'independent continuous balance');
-
-    $('summary-end').value = '2025-01-01';
-    $('calculate-summary').click();
-    await tick();
-    check($('settlement-result').textContent.includes('$8.00') &&
-        !$('record-payment').disabled, 'invalid spending range leaves balance available');
+    check($('summary-results').firstElementChild.querySelector('h3').textContent === 'Outstanding Balance'
+        && !$('summary-start') && !$('individual-share'), 'settlement first without spending filters or share');
+    check($('total-expenses').textContent === '$20.00' && $('settlement-result').textContent.includes('$8.00')
+        && $('individual-totals').textContent.includes('Synthetic A paid$20.00'), 'independent balance and period spending');
+    check($('last-settled').querySelector('time').dateTime === settlementTime &&
+        $('last-settled').textContent.includes('EST'), 'settlement timestamp retains original precision and displays Eastern time');
+    spending = null;
+    await calculateSummary();
+    check($('total-expenses').textContent === 'Unavailable' && $('last-settled').querySelector('time')
+        && !$('record-payment').disabled, 'known settlement can have unknown spending coverage');
+    spending = { total_cents: '2000', first_cents: '2000', second_cents: '0' };
     $('record-payment').click();
     await tick();
     check($('payment-dialog').open && $('payment-amount').value === '8.00', 'prefilled payment');
+    check(!$('payment-request-details').open, 'healthy request ID is collapsed by default');
+    $('payment-request-details').querySelector('summary').click();
+    check($('payment-request-details').open && !!$('payment-request-id').value
+        && !$('copy-payment-request').disabled, 'request ID and copy remain accessible');
     $('payment-amount').value = '8.01';
     $('save-payment').click();
     check(requests.length === 0 && $('payment-message').textContent.includes('payable'), 'UI cap');
@@ -135,6 +148,7 @@ async function runUiChecks() {
     $('save-payment').click();
     await tick();
     check($('save-payment').textContent.includes('Retry') && $('payment-amount').disabled, 'retry stays immutable');
+    check($('payment-request-details').open, 'uncertain response keeps the request ID visible');
     check(!!sessionStorage.getItem(paymentStorageKey()), 'retry saved in tab session');
     $('payment-dialog').close();
     pendingPayment = restorePendingPayment();
@@ -148,6 +162,9 @@ async function runUiChecks() {
     await tick();
     check($('purchase-list').firstElementChild.classList.contains('payment-card') &&
         $('history-message').textContent.includes('$20.00'), 'payment sorting and exclusion from spending');
+    check($('history-individual-totals').textContent.includes('Synthetic A paid$20.00') &&
+        $('purchase-list').querySelector('.purchase-card:not(.payment-card) time').dateTime === '2026-01-02T02:30:12Z',
+        'History shows filtered payer spending and purchase entry time');
     $('history-start').value = '2026-01-02';
     $('filter-history').click();
     await tick();

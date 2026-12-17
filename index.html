@@ -154,7 +154,7 @@
 
         <section id="history-page" class="page" hidden>
 
-            <h2>Purchase History</h2>
+            <h2>History</h2>
 
             <label for="history-start">From</label>
             <input type="date" id="history-start">
@@ -182,7 +182,8 @@
             </button>
 
             <p id="history-message" role="status"></p>
-            <button type="button" id="recover-history-payment">Recover Payment Request</button>
+            <div id="history-individual-totals"></div>
+            <button type="button" id="recover-history-payment" class="secondary-action">Recover Payment Request</button>
 
             <div id="purchase-list"></div>
 
@@ -195,40 +196,27 @@
 
             <h2>Expense Summary</h2>
 
-            <label for="summary-start">Start Date</label>
-            <input type="date" id="summary-start">
-
-            <label for="summary-end">End Date</label>
-            <input type="date" id="summary-end">
-
-            <button id="calculate-summary">
-                Calculate Summary
-            </button>
-
-            <p id="summary-message" role="status"></p>
-
-            <div id="summary-results" hidden>
-
-                <div class="summary-card" data-spending-result>
-                    <h3>Total Shared Expenses</h3>
-                    <p id="total-expenses">$0.00</p>
-                </div>
-
-                <div id="individual-totals" data-spending-result></div>
-
-                <div class="summary-card" data-spending-result>
-                    <h3>Each Person's Share</h3>
-                    <p id="individual-share">$0.00</p>
-                </div>
-
+            <div id="summary-results">
                 <div class="summary-card balance-card">
-                    <h3>Settlement Amount</h3>
+                    <h3>Outstanding Balance</h3>
                     <p id="settlement-result" role="status"></p>
                     <button type="button" id="record-payment" disabled>Record Payment</button>
-                    <button type="button" id="recover-payment">Recover Payment Request</button>
+                    <button type="button" id="recover-payment" class="secondary-action">Recover Payment Request</button>
                 </div>
 
+                <div class="summary-card">
+                    <h3>Last Full Settlement</h3>
+                    <p id="last-settled"></p>
+                </div>
+
+                <div class="summary-card">
+                    <h3>Current-Period Shared Expenses</h3>
+                    <p id="total-expenses"></p>
+                    <div id="individual-totals"></div>
+                </div>
             </div>
+
+            <p id="summary-message" role="status"></p>
 
         </section>
 
@@ -236,10 +224,13 @@
             <form id="payment-form">
                 <h2 id="payment-title">Record Payment</h2>
                 <p id="payment-direction"></p>
-                <p id="payment-retry-help">Keep this request ID if you may need to recover this payment in another tab or browser.</p>
-                <label for="payment-request-id">Request ID</label>
-                <input id="payment-request-id" type="text" readonly>
-                <button type="button" id="copy-payment-request">Copy Request ID</button>
+                <details id="payment-request-details">
+                    <summary>Payment request ID</summary>
+                    <p id="payment-retry-help">Keep this request ID if you may need to recover this payment in another tab or browser.</p>
+                    <label for="payment-request-id">Request ID</label>
+                    <input id="payment-request-id" type="text" readonly>
+                    <button type="button" id="copy-payment-request">Copy Request ID</button>
+                </details>
                 <label for="payment-amount">Amount in USD</label>
                 <input id="payment-amount" inputmode="decimal" required>
                 <div id="payment-reason-field" hidden>

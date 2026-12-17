@@ -157,4 +157,31 @@ with sync_playwright() as playwright:
     assert tab.evaluate("requests.length") == 0
     print("PASS blocked storage preserves exact retry through ambiguous denial and accepts a manual reversal ID while paused")
     unavailable.close()
+    late_failure = browser.new_context(service_workers="block")
+    late_failure.route("**/*", lambda route: route.fulfill(
+        body=html, content_type="text/html"
+    ) if route.request.url == origin + "?manual" else route.abort())
+    tab = late_failure.new_page()
+    sign_in(tab)
+    tab.locator("#record-payment").click()
+    expect(tab.locator("#payment-request-id")).to_be_hidden()
+    tab.evaluate("""() => {
+        const original = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+            if (this === sessionStorage && key === paymentStorageKey()) {
+                throw new DOMException('Quota full', 'QuotaExceededError');
+            }
+            return original.call(this, key, value);
+        };
+    }""")
+    tab.locator("#save-payment").click()
+    expect(tab.locator("#payment-request-id")).to_be_visible()
+    expect(tab.locator("#payment-message")).to_contain_text("then select Save payment again")
+    assert tab.evaluate("requests.length") == 0
+    recovery_id = tab.locator("#payment-request-id").input_value()
+    tab.locator("#save-payment").click()
+    expect(tab.locator("#payment-message")).to_contain_text("Retry this same request")
+    assert tab.evaluate("(id) => requests[0].request_id === id", recovery_id)
+    print("PASS persistence failure after preflight reveals the exact ID before dispatch")
+    late_failure.close()
     browser.close()
