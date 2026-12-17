@@ -223,11 +223,21 @@ async function runUiChecks() {
     const audit = $('purchase-list').querySelector('.payment-card details');
     check(audit.textContent.includes('Recorded') && audit.textContent.includes('Synthetic correction'),
         'members can inspect the complete displayed audit');
-    [...$('purchase-list').querySelectorAll('button')].find(
-        button => button.textContent === 'Correct payment').click();
+    const paymentEdit = $('purchase-list').querySelector('.payment-card .payment-edit-actions');
+    const correct = paymentEdit.querySelector('button');
+    check(!paymentEdit.open && paymentEdit.querySelector('summary').textContent === 'Edit' &&
+        !correct.checkVisibility(), 'payment edit disclosure is collapsed and correction hidden initially');
+    const beforeCorrection = requests.length;
+    paymentEdit.querySelector('summary').click();
+    check(paymentEdit.open && correct.textContent === 'Correct Payment' && correct.checkVisibility() &&
+        requests.length === beforeCorrection, 'Edit reveals correction without sending a request');
+    correct.click();
     await tick();
-    check($('payment-dialog').open && $('payment-reason-field').textContent.includes('change who owes whom'),
-        'correction UI explains possible debt reversal');
+    check(!paymentEdit.open && $('payment-dialog').open &&
+        $('payment-title').textContent === 'Correct Payment' &&
+        $('payment-reason-field').textContent.includes('change who owes whom') &&
+        !$('reverse-payment').hidden && requests.length === beforeCorrection,
+        'correction UI opens with unchanged reversal and reason controls, without submitting');
     document.body.dataset.tests = `passed-${checks}`;
 }
 

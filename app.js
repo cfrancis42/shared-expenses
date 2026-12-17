@@ -567,9 +567,17 @@ function renderPayment(payment) {
     card.append(audit);
     if (payment.action !== 'reverse' &&
         (payment.entered_by === currentUser.id || currentProfile.role === 'admin')) {
-        const correct = element('button', 'Correct payment');
-        correct.addEventListener('click', () => openPayment(payment));
-        card.append(correct);
+        const edit = element('details', undefined, 'payment-edit-actions');
+        const label = element('summary', 'Edit');
+        const correct = element('button', 'Correct Payment');
+        correct.type = 'button';
+        correct.addEventListener('click', () => {
+            edit.open = false;
+            label.focus();
+            openPayment(payment);
+        });
+        edit.append(label, correct);
+        card.append(edit);
     }
     $('purchase-list').append(card);
 }

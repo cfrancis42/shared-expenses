@@ -184,4 +184,36 @@ with sync_playwright() as playwright:
     assert tab.evaluate("(id) => requests[0].request_id === id", recovery_id)
     print("PASS persistence failure after preflight reveals the exact ID before dispatch")
     late_failure.close()
+    # Verify native disclosure keyboard behavior and the compact layout with
+    # production CSS at a narrow mobile viewport; never submit a payment.
+    edit_context = browser.new_context(service_workers="block", viewport={"width": 320, "height": 760})
+    styled_html = html.replace("</head>", f"<style>{(root / 'style.css').read_text()}</style></head>")
+    edit_context.route("**/*", lambda route: route.fulfill(
+        body=styled_html, content_type="text/html"
+    ) if route.request.url == origin + "?manual" else route.abort())
+    tab = edit_context.new_page()
+    sign_in(tab)
+    tab.locator('[data-page="history-page"]').click()
+    edit = tab.locator(".payment-card .payment-edit-actions")
+    summary = edit.locator("summary")
+    correct = edit.get_by_role("button", name="Correct Payment")
+    expect(summary).to_have_text("Edit")
+    expect(correct).to_be_hidden()
+    assert 44 <= summary.bounding_box()["height"]
+    assert summary.bounding_box()["width"] < 150
+    summary.focus()
+    summary.press("Enter")
+    expect(correct).to_be_visible()
+    assert tab.evaluate("requests.length") == 0
+    correct.focus()
+    correct.press("Enter")
+    expect(tab.locator("#payment-dialog")).to_be_visible()
+    expect(tab.locator("#payment-title")).to_have_text("Correct Payment")
+    expect(tab.locator("#reverse-payment")).to_be_visible()
+    assert tab.evaluate("requests.length") == 0
+    tab.locator("#close-payment").click()
+    expect(correct).to_be_hidden()
+    expect(summary).to_be_focused()
+    print("PASS compact payment edit disclosure, keyboard navigation, and correction dialog")
+    edit_context.close()
     browser.close()
