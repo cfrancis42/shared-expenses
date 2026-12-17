@@ -383,6 +383,42 @@ button:focus-visible {
     border-inline-start: 4px solid #6371a4;
 }
 
+.payment-edit-actions {
+    width: fit-content;
+    max-width: 100%;
+    margin-top: 10px;
+}
+
+.payment-edit-actions > summary {
+    width: fit-content;
+    min-height: 44px;
+    padding: 9px 14px;
+    border: 1px solid var(--primary);
+    border-radius: 8px;
+    color: var(--primary);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.payment-edit-actions > summary:hover {
+    background: var(--background);
+}
+
+.payment-edit-actions > summary:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 3px;
+}
+
+.payment-edit-actions > button {
+    width: auto;
+    max-width: 100%;
+    min-height: 44px;
+    padding: 8px 14px;
+    margin-top: 6px;
+    font-size: 14px;
+}
+
 #payment-dialog,
 #recovery-dialog {
     width: min(28rem, 90vw);
