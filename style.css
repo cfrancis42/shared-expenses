@@ -380,7 +380,42 @@ button:focus-visible {
 }
 
 .payment-card {
-    border-inline-start: 4px solid #6371a4;
+    background: #edf5f1;
+    border-bottom: none;
+    border-radius: 8px;
+    /* Extend the tint without shifting the amount or title off the shared grid.
+       The history page has at least 18px of horizontal padding. */
+    margin: 6px -10px;
+    padding-inline: 10px;
+    overflow-wrap: anywhere;
+}
+
+.payment-card .purchase-header {
+    color: var(--primary);
+}
+
+.payment-card .purchase-description {
+    min-width: 0;
+}
+
+.payment-card .purchase-details,
+.payment-audit {
+    color: #586b63;
+}
+
+.payment-audit {
+    margin-top: 5px;
+    font-size: 14px;
+}
+
+.payment-audit > summary {
+    padding-block: 4px;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.payment-audit > ol {
+    padding-inline-start: 24px;
 }
 
 .payment-edit-actions {
@@ -395,14 +430,15 @@ button:focus-visible {
     padding: 9px 14px;
     border: 1px solid var(--primary);
     border-radius: 8px;
-    color: var(--primary);
-    font-size: 14px;
+    background: var(--primary);
+    color: var(--white);
+    font-size: 13px;
     font-weight: 600;
     cursor: pointer;
 }
 
 .payment-edit-actions > summary:hover {
-    background: var(--background);
+    background: var(--primary-dark);
 }
 
 .payment-edit-actions > summary:focus-visible {

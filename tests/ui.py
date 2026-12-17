@@ -194,6 +194,47 @@ with sync_playwright() as playwright:
     tab = edit_context.new_page()
     sign_in(tab)
     tab.locator('[data-page="history-page"]').click()
+    payment = tab.locator(".payment-card")
+    purchase = tab.locator(".purchase-card:not(.payment-card)")
+    expect(payment.locator(".purchase-description")).to_have_text("Payment")
+    expect(payment.locator(".purchase-amount")).to_have_text("$2.00")
+    expect(payment.locator(".purchase-details").first).to_have_text("Jan 2, 2026 (UTC)")
+    expect(payment.locator(".purchase-details").last).to_have_text("Synthetic B → Synthetic A")
+    for width in (320, 390, 768, 1440):
+        tab.set_viewport_size({"width": width, "height": 760})
+        assert payment.evaluate("(card) => getComputedStyle(card).backgroundColor") == "rgb(237, 245, 241)"
+        assert purchase.evaluate("(card) => getComputedStyle(card).backgroundColor") == "rgba(0, 0, 0, 0)"
+        assert payment.evaluate("(card) => getComputedStyle(card).borderInlineStartWidth") == "0px"
+        for name in (".purchase-description", ".purchase-amount"):
+            for prop in ("fontSize", "fontWeight"):
+                read = f"(el) => getComputedStyle(el).{prop}"
+                assert payment.locator(name).evaluate(read) == purchase.locator(name).evaluate(read)
+        a = payment.locator(".purchase-amount").bounding_box()
+        b = purchase.locator(".purchase-amount").bounding_box()
+        assert abs((a["x"] + a["width"]) - (b["x"] + b["width"])) < 1
+        assert payment.evaluate("(card) => card.scrollWidth <= card.clientWidth + 1")
+        assert tab.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert payment.locator(".payment-edit-actions summary").evaluate(
+            "(el) => getComputedStyle(el).backgroundColor") == "rgb(36, 87, 79)"
+    # The original amount and explicit reversal label remain readable in the
+    # same layout, and reversed payments still have no Edit action.
+    tab.set_viewport_size({"width": 320, "height": 760})
+    tab.evaluate("""renderPayment({...syntheticPayments[0],
+        action: 'reverse', original_cents: '300'})""")
+    reversed_card = tab.locator(".payment-card").last
+    expect(reversed_card.locator(".purchase-description")).to_have_text("Payment reversed")
+    expect(reversed_card.locator(".purchase-amount")).to_have_text("$3.00")
+    expect(reversed_card.locator(".payment-edit-actions")).to_have_count(0)
+    assert reversed_card.evaluate("(card) => card.scrollWidth <= card.clientWidth + 1")
+    reversed_card.evaluate("(card) => card.remove()")
+    audit = payment.locator(".payment-audit")
+    expect(audit.locator("ol")).to_be_hidden()
+    audit.locator("summary").click()
+    expect(audit.locator("ol")).to_be_visible()
+    expect(audit.locator("ol")).to_contain_text("Synthetic correction")
+    audit.locator("summary").click()
+    assert tab.evaluate("requests.length") == 0
+    print("PASS sage payment styling, aligned amounts, responsive layout at four widths, reversed payment and audit disclosure")
     edit = tab.locator(".payment-card .payment-edit-actions")
     summary = edit.locator("summary")
     correct = edit.get_by_role("button", name="Correct Payment")

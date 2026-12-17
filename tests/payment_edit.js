@@ -39,7 +39,7 @@ const ctx = vm.createContext({
         openPayment = payment => calls.push(payment);
         function samplePayment(action='record', owner='a') {
             return {payment_id:'sample', action, entered_by:owner, payer:'b', recipient:'a',
-                original_cents:'200', cents:'200', payment_date:'2026-01-02',
+                original_cents:'300', cents:'200', payment_date:'2026-01-02',
                 events:[{action:'record',cents:'200',actor:'a',recorded_at:'2026-01-02T10:00:00Z'}]};
         }
         function renderAs(user, role, action, owner) {
@@ -55,6 +55,17 @@ const ctx = vm.createContext({
     function editor(card) { return card.children.find(n => n.className === 'payment-edit-actions'); }
     for (const [user, role, owner] of [['a','member','a'], ['b','admin','a']]) {
         const card = render(user, role, 'record', owner);
+        assert.equal(card.className, 'purchase-card payment-card');
+        const [header, date, direction] = card.children;
+        assert.equal(header.className, 'purchase-header');
+        assert.equal(header.children[0].className, 'purchase-description');
+        assert.equal(header.children[0].textContent, 'Payment');
+        assert.equal(header.children[1].className, 'purchase-amount');
+        assert.equal(header.children[1].textContent, '$2.00');
+        assert.equal(date.className, 'purchase-details');
+        assert.equal(date.textContent, 'Jan 2, 2026 (UTC)');
+        assert.equal(direction.className, 'purchase-details');
+        assert.equal(direction.textContent, 'B → A');
         const menu = editor(card);
         assert.ok(menu);
         assert.equal(menu.tagName, 'DETAILS');
@@ -64,6 +75,7 @@ const ctx = vm.createContext({
         assert.equal(menu.children[1].textContent, 'Correct Payment');
         assert.equal(menu.children[1].type, 'button');
         const audit = card.children.find(n => n.tagName === 'DETAILS' && n !== menu);
+        assert.equal(audit.className, 'payment-audit');
         assert.equal(audit.children[0].textContent, 'Payment audit history');
         const prior = calls.length;
         menu.open = true;
@@ -75,7 +87,10 @@ const ctx = vm.createContext({
         assert.equal(calls.at(-1).payment_id, 'sample');
     }
     assert.equal(editor(render('b','member','record','a')), undefined);
-    assert.equal(editor(render('a','admin','reverse','a')), undefined);
+    const reversed = render('a','admin','reverse','a');
+    assert.equal(editor(reversed), undefined);
+    assert.equal(reversed.children[0].children[0].textContent, 'Payment reversed');
+    assert.equal(reversed.children[0].children[1].textContent, '$3.00');
     assert.equal(calls.length, 2);
-    console.log('PASS: compact default-closed Edit, existing audit, owner/admin access, nonowner/reversed denial, single correction delegation and focus restoration');
+    console.log('PASS: purchase-aligned payment header, original reversed amount, date and direction, compact default-closed Edit, existing audit, owner/admin access, nonowner/reversed denial, single correction delegation and focus restoration');
 })().catch(error => {console.error(error); process.exitCode = 1;});
