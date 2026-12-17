@@ -226,10 +226,10 @@ async function runUiChecks() {
     const paymentEdit = $('purchase-list').querySelector('.payment-card .payment-edit-actions');
     const correct = paymentEdit.querySelector('button');
     check(!paymentEdit.open && paymentEdit.querySelector('summary').textContent === 'Edit' &&
-        correct.getClientRects().length === 0, 'payment edit disclosure is collapsed and correction hidden initially');
+        !correct.checkVisibility(), 'payment edit disclosure is collapsed and correction hidden initially');
     const beforeCorrection = requests.length;
     paymentEdit.querySelector('summary').click();
-    check(paymentEdit.open && correct.textContent === 'Correct Payment' && correct.getClientRects().length > 0 &&
+    check(paymentEdit.open && correct.textContent === 'Correct Payment' && correct.checkVisibility() &&
         requests.length === beforeCorrection, 'Edit reveals correction without sending a request');
     correct.click();
     await tick();
