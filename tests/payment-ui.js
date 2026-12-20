@@ -4,8 +4,16 @@ const syntheticProfiles = [
 ];
 const syntheticPurchases = [{
     id: 'purchase', purchase_date: '2026-01-01', description: 'Synthetic purchase',
-    amount: 20, paid_by: 'a', entered_by: 'a', receipt_path: 'synthetic/image.png'
+    amount: 20, paid_by: 'a', entered_by: 'a', receipt_path: 'synthetic/image.png', category_id: 1
 }];
+const syntheticCategories = [
+    { id: 1, name: 'Household', archived: false },
+    { id: 2, name: 'Groceries', archived: false },
+    { id: 3, name: 'Archived example', archived: true }
+];
+let categorySchemaAvailable = true;
+let categoryWriteCount = 0;
+let syntheticUser = 'a';
 const syntheticPayments = [{
     payment_id: 'payment', event_version: '1', payment_date: '2026-01-02',
     entered_by: 'a', payer: 'b', recipient: 'a', cents: '200', original_cents: '200',
@@ -27,11 +35,49 @@ let loseResponse = true;
 const db = {
     auth: {
         getSession: async () => ({ data: { session: null } }),
-        signInWithPassword: async () => ({ data: { user: { id: 'a' } } }),
+        signInWithPassword: async () => ({ data: { user: { id: syntheticUser } } }),
         signOut: async () => ({})
     },
     from(table) {
-        let data = { profiles: syntheticProfiles, purchases: syntheticPurchases, categories: [] }[table]
+        if (table === 'categories') {
+            let filters = [];
+            let columns = '';
+            let mutation = null;
+            const result = async () => {
+                if (!categorySchemaAvailable && columns.includes('archived')) {
+                    return { error: { code: '42703', message: 'column archived does not exist' } };
+                }
+                if (mutation) {
+                    categoryWriteCount++;
+                    const target = mutation.action === 'update' && syntheticCategories.find(row =>
+                        filters.every(([key, value]) => row[key] === value));
+                    if (mutation.action === 'update' && !target) return { error: { code: 'PGRST116' } };
+                    if (mutation.changes.name && syntheticCategories.some(row => row !== target &&
+                        row.name.toLowerCase() === mutation.changes.name.toLowerCase())) {
+                        return { error: { code: '23505' } };
+                    }
+                    if (target) Object.assign(target, mutation.changes);
+                    else {
+                        const id = Math.max(...syntheticCategories.map(row => row.id), 0) + 1;
+                        syntheticCategories.push({ id, archived: false, ...mutation.changes });
+                    }
+                    return { data: { ...(target || syntheticCategories.at(-1)) } };
+                }
+                return { data: syntheticCategories.map(row => columns.includes('archived')
+                    ? { ...row } : { id: row.id, name: row.name }).sort((a,b) => a.name.localeCompare(b.name)) };
+            };
+            const query = {
+                select: value => { columns = value; return query; },
+                order: () => query, range: () => query,
+                eq: (key, value) => { filters.push([key, value]); return query; },
+                insert: changes => { mutation = { action: 'insert', changes }; return query; },
+                update: changes => { mutation = { action: 'update', changes }; return query; },
+                single: result,
+                then: resolve => result().then(resolve)
+            };
+            return query;
+        }
+        let data = { profiles: syntheticProfiles, purchases: syntheticPurchases }[table]
             .map(row => ({ ...row }));
         const query = {
             select: () => query, order: () => query, range: () => query,
