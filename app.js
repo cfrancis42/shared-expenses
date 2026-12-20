@@ -8,6 +8,10 @@ let currentProfile = null;
 let profiles = [];
 let categories = [];
 let editingPurchase = null;
+let categoryManagementAvailable = false;
+let categoryRequest = 0;
+let categoryChoice = '';
+const ADD_CATEGORY = '__add_category__';
 
 const $ = id => document.getElementById(id);
 
@@ -160,16 +164,13 @@ async function loadReferenceData() {
                 .select('*')
                 .order('full_name'),
 
-            db.from('categories')
-                .select('*')
-                .order('name')
+            readCategories()
         ]);
 
     if (profileResult.error) throw profileResult.error;
-    if (categoryResult.error) throw categoryResult.error;
-
     profiles = profileResult.data;
-    categories = categoryResult.data;
+    categories = categoryResult.rows;
+    categoryManagementAvailable = categoryResult.enabled;
 
     $('paid-by').replaceChildren();
 
@@ -181,18 +182,247 @@ async function loadReferenceData() {
 
     $('paid-by').value = currentUser.id;
 
-    $('category').replaceChildren();
+    renderCategoryOptions('');
+}
+
+// Preserve compatibility if the frontend is loaded before the additive
+// database release. Only the missing-column error enables the legacy read.
+async function readCategories() {
+    async function read(columns) {
+        const rows = [];
+        for (let offset = 0; ; offset += 500) {
+            const { data, error } = await db.from('categories')
+                .select(columns).order('name').order('id').range(offset, offset + 499);
+            if (error) return { error };
+            rows.push(...data);
+            if (data.length < 500) return { rows };
+        }
+    }
+    let result = await read('id,name,archived');
+    if (result.error?.code === '42703' || result.error?.code === 'PGRST204') {
+        result = await read('id,name');
+        if (result.error) throw result.error;
+        return { rows: result.rows, enabled: false };
+    }
+    if (result.error) throw result.error;
+    return { rows: result.rows, enabled: true };
+}
+
+function renderCategoryOptions(selected = $('category').value) {
+    const select = $('category');
+    if (selected === ADD_CATEGORY) selected = categoryChoice;
+    selected = String(selected || '');
+    const original = String(editingPurchase?.category_id || '');
+    select.replaceChildren();
 
     const blank = element('option', 'Select category');
     blank.value = '';
-    $('category').appendChild(blank);
+    select.appendChild(blank);
 
     categories.forEach(category => {
-        const option = element('option', category.name);
+        const id = String(category.id);
+        if (category.archived && id !== selected && id !== original) return;
+        const option = element('option', category.name + (category.archived ? ' (archived)' : ''));
         option.value = category.id;
-        $('category').appendChild(option);
+        option.disabled = !!category.archived && id !== original;
+        select.appendChild(option);
     });
+    if (selected && !categories.some(category => String(category.id) === selected)) {
+        const unavailable = element('option', 'Unavailable category');
+        unavailable.value = selected;
+        unavailable.disabled = true;
+        select.appendChild(unavailable);
+    }
+    if (categoryManagementAvailable) {
+        const add = element('option', '+ Add Category');
+        add.value = ADD_CATEGORY;
+        select.appendChild(add);
+    }
+    select.value = selected;
+    categoryChoice = select.value;
+    $('manage-categories').hidden = !categoryManagementAvailable;
 }
+
+async function refreshCategories() {
+    const request = ++categoryRequest;
+    const result = await readCategories();
+    if (request !== categoryRequest) return;
+    categories = result.rows;
+    categoryManagementAvailable = result.enabled;
+    renderCategoryOptions();
+    message('category-status');
+}
+
+function selectedPurchaseCategory() {
+    const value = $('category').value;
+    if (!value) return null;
+    const category = categories.find(row => String(row.id) === value);
+    if (!category || (category.archived && String(editingPurchase?.category_id) !== value)) {
+        throw new Error('Please select an active category.');
+    }
+    return category.id;
+}
+
+/* ==========================================
+   SHARED CATEGORY MANAGEMENT
+   ========================================== */
+
+let categoryMode = 'manage';
+let categoryOrigin = 'manage';
+let categoryTarget = null;
+let categoryBusy = false;
+
+function categoryError(error) {
+    if (error?.code === '23505') return 'A category with that name already exists. Archived categories can be restored in Manage Categories.';
+    if (error?.code === 'PGRST116') return 'This category changed in another session. Close and reopen Manage Categories to refresh.';
+    return error?.message || 'Unable to update categories. Please try again.';
+}
+
+function setCategoryBusy(busy) {
+    categoryBusy = busy;
+    for (const id of ['category-name', 'category-save', 'category-close', 'category-add']) {
+        $(id).disabled = busy;
+    }
+    $('category-list').querySelectorAll('button').forEach(button => { button.disabled = busy; });
+}
+
+function renderCategoryList() {
+    const list = $('category-list');
+    list.replaceChildren();
+    for (const category of categories) {
+        const row = element('div', undefined, 'category-row');
+        row.append(element('div', category.name, 'category-row-name'));
+        if (category.archived) row.append(element('div', 'Archived', 'category-row-state'));
+        const actions = element('div', undefined, 'category-row-actions');
+        const rename = element('button', 'Rename');
+        rename.type = 'button';
+        rename.setAttribute('aria-label', 'Rename ' + category.name);
+        rename.addEventListener('click', () => setCategoryMode('rename', category));
+        const toggle = element('button', category.archived ? 'Restore' : 'Archive');
+        toggle.type = 'button';
+        toggle.setAttribute('aria-label', toggle.textContent + ' ' + category.name);
+        toggle.addEventListener('click', () => changeCategory(category, { archived: !category.archived }));
+        actions.append(rename, toggle);
+        row.append(actions);
+        list.append(row);
+    }
+}
+
+function setCategoryMode(mode, target = null) {
+    categoryMode = mode;
+    categoryTarget = target;
+    const managing = mode === 'manage';
+    $('category-title').textContent = managing ? 'Manage Categories' : mode === 'rename' ? 'Rename Category' : 'Add Category';
+    $('category-list-panel').hidden = !managing;
+    $('category-form').hidden = managing;
+    $('category-rename-help').hidden = mode !== 'rename';
+    $('category-name').value = target?.name || '';
+    $('category-close').textContent = !managing && categoryOrigin === 'manage' ? 'Back' : 'Close';
+    message('category-message');
+    if (managing) renderCategoryList();
+    else $('category-name').focus();
+}
+
+async function openCategories(origin) {
+    if (!categoryManagementAvailable || categoryBusy) return;
+    categoryOrigin = origin;
+    setCategoryMode(origin === 'dropdown' ? 'add' : 'manage');
+    $('category-dialog').showModal();
+    if (origin === 'dropdown') {
+        $('category-name').focus();
+        return;
+    }
+    setCategoryBusy(true);
+    try {
+        await refreshCategories();
+        if (!categoryManagementAvailable) throw new Error('Category management is unavailable.');
+        renderCategoryList();
+    } catch (error) {
+        $('category-list').replaceChildren();
+        message('category-message', categoryError(error), 'error');
+    } finally {
+        setCategoryBusy(false);
+        $('category-add').focus();
+    }
+}
+
+function acceptCategory(row) {
+    // Invalidate a read that started before the write was committed.
+    categoryRequest++;
+    categories = [...categories.filter(category => category.id !== row.id), row]
+        .sort((first, second) => first.name.localeCompare(second.name));
+    renderCategoryOptions();
+}
+
+async function writeCategory(target, changes) {
+    if (target) {
+        // Compare both displayed fields, not just the ID, to avoid silently
+        // overwriting another member's intervening changes.
+        return db.from('categories').update(changes)
+            .eq('id', target.id).eq('name', target.name).eq('archived', target.archived)
+            .select('id,name,archived').single();
+    }
+    return db.from('categories').insert(changes).select('id,name,archived').single();
+}
+
+async function changeCategory(target, changes) {
+    if (categoryBusy || !categoryManagementAvailable) return;
+    setCategoryBusy(true);
+    message('category-message', 'Saving category...');
+    try {
+        const { data, error } = await writeCategory(target, changes);
+        if (error) throw error;
+        acceptCategory(data);
+        if (categoryOrigin === 'dropdown' && !target) {
+            renderCategoryOptions(data.id);
+            $('category-dialog').close();
+            message('category-status', 'Category added.', 'success');
+        } else {
+            setCategoryMode('manage');
+            message('category-message', 'Category saved.', 'success');
+        }
+    } catch (error) {
+        message('category-message', categoryError(error), 'error');
+    } finally {
+        setCategoryBusy(false);
+        if ($('category-dialog').open && categoryMode === 'manage') $('category-add').focus();
+    }
+}
+
+$('category').addEventListener('change', () => {
+    if ($('category').value === ADD_CATEGORY) {
+        $('category').value = categoryChoice;
+        openCategories('dropdown');
+    } else {
+        categoryChoice = $('category').value;
+        message('category-status');
+    }
+});
+$('manage-categories').addEventListener('click', () => openCategories('manage'));
+$('category-add').addEventListener('click', () => setCategoryMode('add'));
+$('category-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const name = $('category-name').value.trim().replace(/\s+/gu, ' ');
+    if (!name || [...name].length > 60 || /[\u0000-\u001f\u007f]/u.test(name)) {
+        message('category-message', 'Enter a category name between 1 and 60 characters.', 'error');
+        return;
+    }
+    changeCategory(categoryTarget, { name });
+});
+$('category-close').addEventListener('click', () => {
+    if (categoryBusy) return;
+    if (categoryOrigin === 'manage' && categoryMode !== 'manage') {
+        setCategoryMode('manage');
+        $('category-add').focus();
+    }
+    else $('category-dialog').close();
+});
+$('category-dialog').addEventListener('cancel', event => {
+    if (categoryBusy) event.preventDefault();
+});
+$('category-dialog').addEventListener('close', () => {
+    (categoryOrigin === 'dropdown' ? $('category') : $('manage-categories')).focus();
+});
 
 /* ==========================================
    PAGE NAVIGATION
@@ -213,6 +443,10 @@ function showPage(pageId) {
     if (pageId === 'history-page') loadHistory();
 
     if (pageId === 'summary-page') calculateSummary();
+
+    if (pageId === 'add-page') refreshCategories().catch(error => {
+        message('category-status', 'Categories could not be refreshed: ' + error.message, 'error');
+    });
 }
 
 document.querySelectorAll('nav button').forEach(button => {
@@ -282,6 +516,7 @@ $('purchase-form').addEventListener('submit', async event => {
             throw new Error('Enter a valid description and amount.');
         }
 
+        const categoryId = selectedPurchaseCategory();
         const file = $('receipt').files[0];
 
         if (file) {
@@ -292,9 +527,7 @@ $('purchase-form').addEventListener('submit', async event => {
             purchase_date: $('purchase-date').value,
             description: description,
             amount: amount,
-            category_id: $('category').value
-                ? Number($('category').value)
-                : null,
+            category_id: categoryId,
             paid_by: $('paid-by').value,
             split_percentage: 50,
             receipt_path: newReceipt
@@ -374,6 +607,7 @@ function resetPurchaseForm() {
     editingPurchase = null;
 
     $('purchase-form').reset();
+    renderCategoryOptions('');
     $('purchase-date').value = localDate();
     $('paid-by').value = currentUser.id;
 
@@ -396,7 +630,7 @@ function editPurchase(purchase) {
     $('purchase-date').value = purchase.purchase_date;
     $('description').value = purchase.description;
     $('amount').value = purchase.amount;
-    $('category').value = purchase.category_id || '';
+    renderCategoryOptions(purchase.category_id || '');
     $('paid-by').value = purchase.paid_by;
     $('receipt').value = '';
 
@@ -480,9 +714,10 @@ async function loadHistory() {
     $('history-individual-totals').replaceChildren();
 
     try {
-        const [purchases, paymentResult] = await Promise.all([
+        const [purchases, paymentResult, categoriesRefreshed] = await Promise.all([
             getPurchases(start, end, ascending),
-            getPayments(start, end).then(data => ({ data }), () => ({ data: [], failed: true }))
+            getPayments(start, end).then(data => ({ data }), () => ({ data: [], failed: true })),
+            refreshCategories().then(() => true, () => false)
         ]);
         if (request !== historyRequest) return;
 
@@ -501,7 +736,8 @@ async function loadHistory() {
         const total = purchases.reduce((sum, purchase) =>
             sum + Math.round(Number(purchase.amount) * 100), 0);
         message('history-message', `${purchases.length} purchases | Total: ${money(total / 100)}`
-            + (paymentResult.failed ? ' | Payments unavailable.' : ''));
+            + (paymentResult.failed ? ' | Payments unavailable.' : '')
+            + (categoriesRefreshed ? '' : ' | Category labels may be out of date.'));
         const byPayer = new Map();
         for (const purchase of purchases) {
             byPayer.set(purchase.paid_by, (byPayer.get(purchase.paid_by) || 0n)
