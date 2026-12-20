@@ -14,7 +14,7 @@
 
     <title>Shared Expenses</title>
 
-    <link rel="stylesheet" href="style.css?v=8d0e7079a27c">
+    <link rel="stylesheet" href="style.css?v=75de0d2229f5">
 
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
@@ -120,6 +120,8 @@
                 <select id="category">
                     <option value="">Select category</option>
                 </select>
+                <button type="button" id="manage-categories" class="secondary-action" hidden>Manage Categories</button>
+                <p id="category-status" role="status"></p>
 
 
                 <label for="paid-by">Paid By</label>
@@ -220,6 +222,21 @@
 
         </section>
 
+        <dialog id="category-dialog" aria-labelledby="category-title">
+            <h2 id="category-title">Manage Categories</h2>
+            <div id="category-list-panel">
+                <div id="category-list"></div>
+                <button type="button" id="category-add">+ Add Category</button>
+            </div>
+            <form id="category-form" hidden>
+                <label for="category-name">Category name</label>
+                <input id="category-name" type="text" maxlength="60" required autocomplete="off">
+                <p id="category-rename-help" hidden>Renaming also updates the category label on existing purchases.</p>
+                <button type="submit" id="category-save">Save Category</button>
+            </form>
+            <p id="category-message" role="status"></p>
+            <button type="button" id="category-close">Close</button>
+        </dialog>
         <dialog id="payment-dialog" aria-labelledby="payment-title">
             <form id="payment-form">
                 <h2 id="payment-title">Record Payment</h2>
@@ -258,7 +275,7 @@
     </main>
 
     <script src="config.js"></script>
-    <script src="app.js?v=cf698ee39e00"></script>
+    <script src="app.js?v=c18b1a6a5dbc"></script>
 
 </body>
 </html>
