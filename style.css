@@ -456,7 +456,8 @@ button:focus-visible {
 }
 
 #payment-dialog,
-#recovery-dialog {
+#recovery-dialog,
+#category-dialog {
     width: min(28rem, 90vw);
     box-sizing: border-box;
     border: 1px solid #acb5ce;
@@ -465,7 +466,8 @@ button:focus-visible {
 }
 
 #payment-dialog::backdrop,
-#recovery-dialog::backdrop {
+#recovery-dialog::backdrop,
+#category-dialog::backdrop {
     background: rgb(0 0 0 / 45%);
 }
 
@@ -486,4 +488,58 @@ button:focus-visible {
 
 #payment-request-details summary {
     cursor: pointer;
+}
+
+#manage-categories {
+    width: auto;
+    margin-top: 4px;
+    min-height: 44px;
+    font-size: 14px;
+    padding: 8px 4px;
+}
+
+#category-status,
+#category-message {
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+
+#category-status:empty,
+#category-message:empty {
+    display: none;
+}
+
+#category-dialog {
+    max-height: 85vh;
+    overflow-y: auto;
+    color: var(--text);
+}
+
+.category-row {
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+
+.category-row-name {
+    font-weight: 600;
+}
+
+.category-row-state {
+    font-size: 14px;
+    color: var(--muted);
+}
+
+.category-row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.category-row-actions button {
+    width: auto;
+    min-height: 44px;
+    margin-top: 6px;
+    padding: 8px 12px;
+    font-size: 14px;
 }
