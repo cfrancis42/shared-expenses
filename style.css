@@ -487,3 +487,37 @@ button:focus-visible {
 #payment-request-details summary {
     cursor: pointer;
 }
+/* Shared app footer */
+.courtney-footer {
+    max-width: 750px;
+    margin: 16px auto 0;
+    padding: 0 4px;
+    text-align: center;
+}
+.courtney-footer a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .3em;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 4px 8px;
+    color: var(--primary);
+    font-size: 14px;
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: .15em;
+}
+.courtney-footer a:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 3px;
+    border-radius: 4px;
+}
+.courtney-visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
